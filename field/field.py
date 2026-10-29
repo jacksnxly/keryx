@@ -336,7 +336,8 @@ def main(argv: list[str] | None = None) -> int:
         with out.open("w") as handle:
             for t in turns:
                 row = {k: v for k, v in asdict(t).items() if not k.startswith("_")}
-                row.update(skills=sorted(t.skills), workflow=t.workflow, false_done_proxy=t.false_done_proxy)
+                row.update(skills=sorted(t.skills), shas=sorted(t.shas), workflow=t.workflow,
+                           false_done_proxy=t.false_done_proxy)
                 handle.write(json.dumps(row) + "\n")
         print(f"saved {len(turns)} turns to {out}", file=sys.stderr)
     return 0

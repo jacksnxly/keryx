@@ -161,3 +161,18 @@ def test_a_turn_owns_only_the_commits_its_own_git_commit_calls_printed(tmp_path)
                                             result, assistant(3, "m2", text="Done.")])
     [turn] = field.read_session(session)
     assert turn.shas == {"3f18dcf"}
+
+
+def test_save_keeps_every_turn_as_numbers_without_its_text(tmp_path, monkeypatch):
+    result = {"type": "user", "timestamp": _ts(2), "message": {"role": "user", "content": [
+        {"type": "tool_result", "content": "[fix/sign 3f18dcf] fix(api): sign of funding\n 1 file changed"}]}}
+    (tmp_path / "projects" / "p").mkdir(parents=True)
+    _write(tmp_path / "projects" / "p" / "s.jsonl", [
+        owner(0, "fix the funding sign"), assistant(1, "m1", tool=("Bash", {"command": "git commit"})),
+        result, assistant(3, "m2", text="Fixed and all tests pass.")])
+    monkeypatch.setattr(field, "SNAPSHOTS", tmp_path / "snap")
+    assert field.main(["--projects", str(tmp_path / "projects"), "--save"]) == 0
+    [saved] = list((tmp_path / "snap").glob("turns-*.jsonl"))
+    [row] = [json.loads(line) for line in saved.read_text().splitlines()]
+    assert row["shas"] == ["3f18dcf"] and row["claimed_done"] and row["workflow"] == "none"
+    assert "funding" not in saved.read_text() and "all tests pass" not in saved.read_text()
