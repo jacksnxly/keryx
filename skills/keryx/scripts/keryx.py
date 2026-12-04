@@ -1442,6 +1442,59 @@ def vibe_launch(key_file: Path, pipe: Path, sealed_cmd: list[str]) -> list[str]:
             str(key_file), str(pipe), *sealed_cmd]
 
 
+def vibe_sandboxed_tool(text: str) -> str | None:
+    """The first command in a brief that applies its own macOS sandbox: `swift build`, `swift test`,
+    `swift run`, `swift package`, `xcodebuild`, `bazel`. Inside a sandbox macOS starts no second one,
+    so such a command fails inside a Vibe round. Whole words, any letter case, any white space
+    between the two words of a swift command; the answer is the command in lower case with one
+    space. Nothing else counts — not "Swift", not "playwright", not "bazelisk"."""
+    found = []
+    for tool in ("swift build", "swift test", "swift run", "swift package", "xcodebuild", "bazel"):
+        pattern = r"\b" + r"\s+".join(re.escape(word) for word in tool.split()) + r"\b"
+        match = re.search(pattern, text or "", re.I)
+        if match:
+            found.append((match.start(), tool))
+    return min(found)[1] if found else None
+
+
+def vibe_nested_sandbox(text) -> bool:
+    """True when a tool's output shows that macOS refused to start a second sandbox inside the
+    round's (SwiftPM's and Chromium's own words); false for anything else, None included."""
+    return bool(re.search(r"sandbox_apply: Operation not permitted"
+                          r"|sandbox initialization failed: Operation not permitted", str(text or "")))
+
+
+def _vibe_nested_sandbox_hit(event: dict) -> tuple[str, str] | None:
+    """The command and the matching line of a tool call whose own sandbox was refused inside the
+    round's: the call's output text, or a failed call's error message."""
+    if not isinstance(event, dict) or event.get("type") != "effect":
+        return None
+    detail = event.get("detail") or {}
+    state = event.get("state") or {}
+    texts = [state.get("outputText")]
+    if state.get("status") == "failed":
+        texts += [state.get("errorMessage"), state.get("error"), state.get("message")]
+    command = str((detail.get("input") or {}).get("command") or detail.get("toolName") or "a tool call")
+    for text in [str(t) for t in texts if isinstance(t, str) and t]:
+        line = next((ln.strip() for ln in text.splitlines() if vibe_nested_sandbox(ln)), None)
+        if line:
+            return command, line
+    return None
+
+
+def _vibe_next_rung(config: dict, runner: str, environ: dict) -> str:
+    """The executor after `runner` in the saved ladder, as the usage-limit refusal names it."""
+    at = dt.datetime.now(dt.timezone.utc)
+    return _executor_after(ordered_ladder(config, at), runner, environ, at)
+
+
+def _vibe_sandboxed_tool_refusal(tool: str, config: dict, runner: str, environ: dict) -> str:
+    """The refusal a brief with its own sandbox tool gets, on create and on follow-up alike."""
+    return (f"`{tool}` applies its own macOS sandbox, which cannot start inside a Vibe round; "
+            f"pass --ignore-sandbox-tools to send the brief anyway; "
+            f"next rung: {_vibe_next_rung(config, runner, environ)}")
+
+
 def vibe_seal_reason() -> str | None:
     """None when the macOS sandbox can seal a round here; otherwise one short sentence saying why it
     cannot: sandbox-exec is not installed (this is not macOS), or a sandbox is already applied to this
@@ -3473,15 +3526,23 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
         print(f"cost not recorded: {exc}")
 
 
-def _refuse_vibe_followup(d: Path, agent: dict, args) -> None:
+def _refuse_vibe_followup(d: Path, agent: dict, args, config: dict, environ: dict) -> None:
     """A Vibe follow-up is refused before it opens a round folder, with the same messages as `create`:
-    a Vibe provider has no plan mode, and the macOS sandbox must be usable here."""
+    a Vibe provider has no plan mode, the macOS sandbox must be usable here, and a brief that names a
+    tool with its own sandbox is refused unless --ignore-sandbox-tools says otherwise. The round's
+    choice is saved in agent.json before anything launches."""
     if args.mode == "plan":
         raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
     reason = vibe_seal_reason()
     if reason is not None:
         raise LoopError("the Vibe runner seals its key file with the macOS sandbox, and it cannot be "
                         f"used here: {reason}")
+    runner = str(agent.get("runner") or "")
+    tool = vibe_sandboxed_tool(read_prompt(args.prompt_file))
+    if tool is not None and not args.ignore_sandbox_tools:
+        raise LoopError(_vibe_sandboxed_tool_refusal(tool, config, runner, environ))
+    agent["ignoreSandboxTools"] = bool(args.ignore_sandbox_tools)
+    save_json(d / "agent.json", agent)
 
 
 def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
@@ -4658,6 +4719,9 @@ def cmd_create(args) -> int:
         if vibe:
             if args.mode == "plan":
                 raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
+            tool = vibe_sandboxed_tool(read_prompt(args.prompt_file))
+            if tool is not None and not args.ignore_sandbox_tools:
+                raise LoopError(_vibe_sandboxed_tool_refusal(tool, config, runner, environ))
             codex_key(provider, dict(os.environ))  # no key file: fail before a worktree exists
             seal_reason = vibe_seal_reason()
             if seal_reason is not None:
@@ -4705,6 +4769,8 @@ def cmd_create(args) -> int:
                                   write_codex_home(d, provider) if provider else write_cli_config(d))}
         if provider:
             agent["runnerKind"] = provider["runner"]
+        if vibe:
+            agent["ignoreSandboxTools"] = bool(args.ignore_sandbox_tools)
         save_json(d / "agent.json", agent)
         r = new_round(d, args.prompt_file)
         pid = cli_launch(d, r, agent, read_prompt(args.prompt_file), args.mode)
@@ -4788,7 +4854,7 @@ def cmd_followup(args) -> int:
         if not agent.get("sessionId"):
             raise LoopError("no session id recorded yet; run `wait` on the previous run first")
         if agent.get("runnerKind") == "vibe":
-            _refuse_vibe_followup(d, agent, args)
+            _refuse_vibe_followup(d, agent, args, config, environ)
         r = new_round(d, args.prompt_file)
         pid = cli_launch(d, r, agent, read_prompt(args.prompt_file), args.mode)
         _reserve_round(d, str(agent.get("runner") or ""), read_prompt(args.prompt_file), environ)
@@ -4839,8 +4905,9 @@ def _wait_cli(d: Path, args) -> int:
     stall_after = max(args.stall, args.tool_timeout) if vibe else args.stall
     deadline = time.monotonic() + args.timeout
     offset = 0
-    timed_out = is_stalled = lingered = False
+    timed_out = is_stalled = lingered = stopped_own_sandbox = False
     stop_reason = ""
+    needs_own_sandbox: tuple[str, str] | None = None  # (command, evidence) of a refused own sandbox
     seen: list[dict] = []
     in_flight: dict = {}  # call id -> (started, command)
     result_at = None
@@ -4869,11 +4936,13 @@ def _wait_cli(d: Path, args) -> int:
                             in_flight.pop(call_id, None)
                     if event.get("type") in result_types:
                         result_at = time.time()
+                    if vibe and needs_own_sandbox is None and not agent.get("ignoreSandboxTools"):
+                        needs_own_sandbox = _vibe_nested_sandbox_hit(event)
                     summary = cli_summary(event)
                     if summary:
                         print(f"{now()} {summary}", flush=True)
         if exit_file.exists() or not pid_alive(pid):
-            break
+            break  # a round that has already ended is never changed by the sandbox check: its exit decides
         if result_at is not None and time.time() - result_at >= args.result_grace:
             lingered, stop_reason = True, f"reported its result but did not exit within {args.result_grace}s"
         # Silence counts from the log's last write, so a wait started on a run that went quiet long ago sees it.
@@ -4888,6 +4957,12 @@ def _wait_cli(d: Path, args) -> int:
         if lingered or is_stalled or timed_out:
             (r / "processes.txt").write_text(process_snapshot(pid))
             kill_tree(pid)
+            break
+        if vibe and needs_own_sandbox is not None:
+            # The round is still running and a tool's own sandbox was refused inside the round's.
+            (r / "processes.txt").write_text(process_snapshot(pid))
+            kill_tree(pid)
+            stopped_own_sandbox = True
             break
         time.sleep(3)
     code = None
@@ -4907,11 +4982,17 @@ def _wait_cli(d: Path, args) -> int:
         outcome["status"] = "CANCELLED"
     if is_stalled:
         outcome["status"] = "STALLED"
+    if stopped_own_sandbox:
+        outcome["status"] = "ERROR"
+        outcome["result"] = (f"`{needs_own_sandbox[0]}` applies its own macOS sandbox, which cannot "
+                             f"start inside a Vibe round\n\n{needs_own_sandbox[1]}")
     if outcome["session_id"] and outcome["session_id"] != agent.get("sessionId"):
         agent["sessionId"] = outcome["session_id"]
         save_json(d / "agent.json", agent)
     run.update({"status": outcome["status"], "exit": outcome["exit"], "durationMs": outcome["durationMs"],
                 "sessionId": outcome["session_id"], "endedAt": now()})
+    if stopped_own_sandbox:
+        run["needsOwnSandbox"] = {"command": needs_own_sandbox[0], "evidence": needs_own_sandbox[1]}
     (r / "result.md").write_text(outcome["result"])
     limit = round_usage_limit(r) if outcome["status"] == "ERROR" else None
     if limit:
@@ -4934,6 +5015,18 @@ def _wait_cli(d: Path, args) -> int:
     append_log(d, "dispatch", f"run {r.name}: ended", why, f"exit {outcome['exit']}, {r / 'result.md'}",
                f"{outcome['status']} in {outcome['durationMs']} ms")
     print(f"run {r.name} {outcome['status']} (exit {outcome['exit']}); result saved to {r / 'result.md'}")
+    if stopped_own_sandbox:
+        try:
+            next_rung = _vibe_next_rung(load_config(dict(os.environ)), str(agent.get("runner") or ""),
+                                        dict(os.environ))
+        except (OSError, LoopError):
+            next_rung = "inline"
+        append_log(d, "dispatch", f"run {r.name}: stopped, a tool needs its own sandbox",
+                   f"`{needs_own_sandbox[0]}` applies its own macOS sandbox, which cannot start inside "
+                   "a Vibe round", f"{r / 'events.ndjson'}", "ERROR")
+        print(f"NEEDS_OWN_SANDBOX  {needs_own_sandbox[0]}: {needs_own_sandbox[1][:200]}; "
+              f"next rung: {next_rung}")
+        return 2
     if is_stalled:
         print("the executor stopped talking without a final report; its commits are on the branch above: "
               "fetch and check them, and follow up for anything missing")
@@ -6570,12 +6663,16 @@ def main(argv=None) -> int:
     c.add_argument("--dry-run", action="store_true")
     c.add_argument("--ignore-limit", action="store_true",
                    help="skip the usage-limit and parallel-cap checks (a limit that lifted early)")
+    c.add_argument("--ignore-sandbox-tools", action="store_true",
+                   help="vibe: send a brief that names a tool with its own macOS sandbox anyway")
     f = sub.add_parser("followup")
     f.add_argument("--slug", required=True)
     f.add_argument("--prompt-file", required=True)
     f.add_argument("--mode", choices=["agent", "plan"], default="agent")
     f.add_argument("--ignore-limit", action="store_true",
                    help="skip the usage-limit and parallel-cap checks (a limit that lifted early)")
+    f.add_argument("--ignore-sandbox-tools", action="store_true",
+                   help="vibe: send a brief that names a tool with its own macOS sandbox anyway")
     w = sub.add_parser("wait")
     w.add_argument("--slug", required=True)
     w.add_argument("--timeout", type=int, default=3 * 3600)
