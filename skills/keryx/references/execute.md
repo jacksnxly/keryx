@@ -10,6 +10,7 @@ keryx works with Claude Code alone. Which executors a person has, and in which o
 | Cursor CLI | `cli` | `keryx.py create --runner cli`: `.worktrees/cursor-<slug>`, branch `cursor/<slug>`; commits stay local. Its permission rules refuse it the runs' QA evidence and reproductions and the memory. |
 | GLM Coding Plan | `glm` | `keryx.py create --runner glm`: headless Claude Code on a GLM Coding Plan, `.worktrees/glm-<slug>`, branch `glm/<slug>`. The model is a third party's: it sees the repository, never credentials (secret variables stripped, `.env` files and key folders denied, no MCP servers); its permission rules refuse it every run and the memory in `.keryx/` (its own config is `.keryx/glm/<slug>/`). Permission rules cover its file tools and commands such as `cat`, not a script that opens a file itself. |
 | A Codex provider | `<name>` | `keryx.py create --runner <name>`: a provider declared in `config.json` (`"runner": "codex"`), run through `codex exec` — `.worktrees/<name>-<slug>`, branch `<name>/<slug>`. Full access on this machine (it can read the provider's key file and the run records under `.keryx/` — unlike the glm runner's read rules), a scrubbed environment and its own `CODEX_HOME` (`.keryx/codex/<slug>/`, no MCP servers). gh gets a placeholder token so gh commands fail (`GH_CONFIG_DIR` stays an empty folder). No git credentials over HTTPS, git over SSH off (`GIT_SSH_COMMAND=false`); pushes go nowhere. These guards stop mistakes, not a determined executor that runs with your user's rights (keychain, SSH keys). The key comes from the provider's `keyFile` and never reaches its shells' environment. |
+| A Vibe provider | `<name>` | `keryx.py create --runner <name>`: a provider declared in `config.json` (`"runner": "vibe"`), run through the official Mistral Vibe CLI headless — `.worktrees/<name>-<slug>`, branch `<name>/<slug>`. macOS only (the guard is the macOS sandbox), no plan mode. The sandbox seals the key file and the home's guard files against reads and renames, the shell wrapper drops the key from every command the model runs, the home (`.keryx/vibe/<slug>/`) is rebuilt for every launch, skills, MCP servers and connectors are off, and the worktree stays untrusted so its `AGENTS.md` is not loaded by the CLI: the brief carries the rules. Like a Codex provider it can read other files on the machine and the run records under `.keryx/`, and a debugger attached to the CLI's own process is not blocked. |
 | Cursor Cloud Agent | `cloud` | `keryx.py create --runner cloud`: on Cursor's machines; the repository must be on GitHub. |
 | You, inline | `inline` | S work, M work that is mostly judgement, and the rung after the last executor. |
 
@@ -33,6 +34,15 @@ A provider can instead run on a ChatGPT login: it names `codexHome`, a Codex hom
 "providers": {"codex-a": {"runner": "codex", "codexHome": "~/.config/keryx/codex/a",
                           "model": "gpt-6.2-sol", "effort": "high"}}
 ```
+
+A provider can also run through the official Mistral Vibe CLI, which draws the plan's Vibe allowance where a Codex provider on the same key draws the API allowance:
+
+```json
+"providers": {"mistral-vibe-cli": {"runner": "vibe", "keyFile": "~/.config/mistral/vibe.key",
+                                   "model": "zai-glm-5-3", "effort": "high"}}
+```
+
+Its rounds run headless inside the macOS sandbox: the key file is sealed against reads and renames (the model's shell cannot see `MISTRAL_API_KEY`, and the sandbox stops a `cat`, a hard link, a symlink, a copy or a `mv` of the key file), the home the CLI reads (`.keryx/vibe/<slug>/`) is rebuilt for every launch so no planted hook, env file or plugin survives, every skill, MCP server and connector is off, and the worktree is never `--trust`ed, so its `AGENTS.md` is not loaded by the CLI — the brief carries the rules. Its limits, plainly: macOS only (`sandbox-exec`); a tool that applies its own macOS sandbox (SwiftPM, Chromium) fails inside a round; there is no plan mode; like a Codex provider it can still read other files on the machine and the run records under `.keryx/`; and a debugger attached to the CLI's own process is not blocked.
 
 ### A usage limit
 

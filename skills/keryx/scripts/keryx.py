@@ -20,12 +20,16 @@ the coordinator. Two runners do the implementing:
          `create --runner subagent` prepares its worktree (.worktrees/sub-<slug>, branch sub/<slug>)
          and loop state but starts no process; the coordinator marks the round's outcome with `mark`.
          The subagent's worktree cannot push (a per-worktree push URL goes nowhere).
-  <name>  a provider declared in config.json ("providers": {name: {"runner": "codex", "baseUrl": …,
-         "keyFile": …, "model": …}}), run through `codex exec` against that provider's API. Same
-         worktree model: .worktrees/<name>-<slug>, branch <name>/<slug>. The key is read from keyFile
-         and passed only as $KERYX_CODEX_API_KEY in the executor's own CODEX_HOME; it is never printed.
-         Instead of baseUrl and keyFile a provider may name "codexHome": a Codex home where the owner ran
-         `codex login` with a ChatGPT account; no API key is used and keryx owns that home's config.toml.
+  <name>  a provider declared in config.json ("providers"), run through a provider runner of its own.
+         "runner": "codex" runs `codex exec` against that provider's API ({"baseUrl": …, "keyFile": …,
+         "model": …}); instead of baseUrl and keyFile it may name "codexHome": a Codex home where the
+         owner ran `codex login` with a ChatGPT account; no API key is used and keryx owns that home's
+         config.toml. "runner": "vibe" runs the official Mistral Vibe CLI headless ({"keyFile": …,
+         "model": …}), so its rounds draw the plan's Vibe allowance where a Codex provider on the same
+         key would draw the API allowance. Same worktree model: .worktrees/<name>-<slug>, branch
+         <name>/<slug>. The key is read from keyFile and passed only as $KERYX_CODEX_API_KEY in the
+         executor's own CODEX_HOME (codex), or as $MISTRAL_API_KEY in the environment of the
+         sandbox-sealed CLI (vibe); it is never printed.
 
 The ladder of executors a machine has, in the order to try them, is saved once with `setup`;
 after a failed run, `create` on the same slug hands it to the next executor (the last rung is
@@ -82,7 +86,9 @@ CLI runner: uses the CLI's own login (`agent login`).
 GLM runner: the plan key comes from $GLM_API_KEY or ~/.config/glm/coding-plan.key; it is never printed
 or written into the state dir by this script.
 Provider runner: the key comes from the provider's keyFile in config.json; it is never printed or
-written to disk by this script.
+written to disk by this script. A codex provider's key reaches the executor only as $KERYX_CODEX_API_KEY
+in the environment of its own CODEX_HOME; a Vibe provider's key reaches only the macOS-sandboxed CLI's
+own environment as $MISTRAL_API_KEY, and the shell that CLI hands the model drops it.
 """
 
 from __future__ import annotations
@@ -98,6 +104,7 @@ import mimetypes
 import os
 import re
 import selectors
+import shutil
 import signal
 import subprocess
 import statistics
@@ -171,12 +178,22 @@ GLM_DENY = [f"Bash({c} *)" for c in (
     "Read(**/.env)", "Read(**/.env.*)", "Read(//**/.env)", "Read(//**/.env.*)", "Edit(**/.env*)", "Edit(//**/.env*)",
     "Bash(cp *.env*)", "Bash(cat *.env*)", "Bash(grep *.env*)", "Bash(source *.env*)",
 ]
-# A provider declared in config.json ("providers") runs on this machine through `codex exec`; Codex is the
-# only provider runner today. Its key file is named in the config, and the key itself reaches the executor
-# only as $KERYX_CODEX_API_KEY in the environment of its own CODEX_HOME.
-PROVIDER_RUNNERS = ("codex",)
+# A provider declared in config.json ("providers") runs on this machine through a runner of its own:
+# `codex exec` (runner "codex") against the provider's API, or the official Mistral Vibe CLI (runner
+# "vibe", headless), whose rounds draw the plan's Vibe allowance. A codex provider's key file is named
+# in the config, and the key itself reaches the executor only as $KERYX_CODEX_API_KEY in the
+# environment of its own CODEX_HOME. A Vibe provider's key reaches only the macOS-sandboxed CLI's own
+# environment as $MISTRAL_API_KEY, and the shell that CLI hands the model drops it.
+PROVIDER_RUNNERS = ("codex", "vibe")
 CODEX_KEY_ENV = "KERYX_CODEX_API_KEY"
 CODEX_METER_TIMEOUT = 20
+# The pinned Mistral Vibe CLI, the wrapper that is its shell tool, and the macOS sandbox that seals
+# a Vibe round's key file: without a usable sandbox a Vibe round is refused before it starts.
+VIBE_PIN = "mistral-vibe==3.2.1"
+VIBE_PYTHON = "3.14"
+VIBE_KEY_ENV = "MISTRAL_API_KEY"
+VIBE_SHELL = "keryx-shell"
+VIBE_SANDBOX = "/usr/bin/sandbox-exec"
 # A provider name is no built-in executor (EXECUTORS): lowercase, 2-31 characters, a letter first.
 PROVIDER_NAME = re.compile(r"[a-z][a-z0-9-]{1,30}")
 # codexConfig may carry any scalar Codex setting except the ones keryx writes itself.
@@ -711,9 +728,9 @@ def parse_env(pairs: list[str]) -> dict:
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
             raise LoopError(f"--env expects NAME=value, got {pair!r}")
         if (key in ("KUBECONFIG", "SSH_AUTH_SOCK", "PATH", "EXIT_FILE", "CURSOR_CONFIG_DIR", "CODEX_HOME",
-                    CODEX_KEY_ENV, "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GIT_SSH_COMMAND",
+                    CODEX_KEY_ENV, VIBE_KEY_ENV, "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "GIT_SSH_COMMAND",
                     "GIT_TERMINAL_PROMPT")
-                or key.startswith(("GIT_CONFIG", "ANTHROPIC", "CLAUDE", "GLM_", "OPENAI", "CODEX"))
+                or key.startswith(("GIT_CONFIG", "ANTHROPIC", "CLAUDE", "GLM_", "OPENAI", "CODEX", "VIBE_"))
                 or "ASKPASS" in key.upper()):
             raise LoopError(f"--env may not set {key} (a guard rail of the local runners)")
         out[key] = value
@@ -1235,6 +1252,209 @@ def write_codex_home(d: Path, provider: dict) -> Path:
     return home
 
 
+# ---------------------------------------------------------------- provider runner (the Mistral Vibe CLI)
+
+
+def vibe_command(model: str, prompt_file: str, out_dir: str, session_id: str | None,
+                 effort: str | None) -> list[str]:
+    """The headless Mistral Vibe CLI invocation for one Vibe round: the pinned CLI, the brief in a file,
+    one JSON object per finished message or tool call, everything auto-approved (the guard is the macOS
+    sandbox, never a CLI setting). A new session names its model and thinking level; a follow-up only
+    resumes its session (the CLI refuses --model and --thinking on one). Never --trust: a trusted
+    worktree's own .vibe/config.toml would outrank the guard config. Never the brief in argv."""
+    cmd = ["uvx", "--python", VIBE_PYTHON, "--from", VIBE_PIN, "vibe",
+           "--prompt-file", prompt_file, "--output", "streaming", "--output-dir", out_dir,
+           "--auto-approve"]
+    if session_id:
+        return cmd + ["--resume", session_id]
+    cmd += ["--model", model]
+    return cmd + (["--thinking", effort] if effort else [])
+
+
+def vibe_probe_command(model: str, effort: str | None, prompt_file: str, out_dir: str) -> list[str]:
+    """The preflight's one-turn probe: a new session that approves nothing, so a model that reaches
+    for a tool simply stops (--max-turns 1, no --auto-approve)."""
+    cmd = ["uvx", "--python", VIBE_PYTHON, "--from", VIBE_PIN, "vibe",
+           "--prompt-file", prompt_file, "--output", "streaming", "--output-dir", out_dir,
+           "--max-turns", "1", "--model", model]
+    return cmd + (["--thinking", effort] if effort else [])
+
+
+def _vibe_home_dir(d: Path) -> Path:
+    """Where a Vibe round's home lives: beside the runs (.keryx/vibe/<slug>/), as for a Codex home;
+    a run folder somewhere else keeps it inside itself."""
+    if d.parent.name == "runs" and d.parent.parent.name == ".keryx":
+        return d.parent.parent / "vibe" / d.name
+    return d / "vibe-home"
+
+
+def write_vibe_home(d: Path, provider: dict) -> Path:
+    """The round's VIBE_HOME, rebuilt for every launch: only logs/ (the CLI's sessions) survives, so a
+    planted hooks.toml, .env, trusted folder or plugin is gone before the CLI starts. The config turns
+    off everything that reaches beyond the brief (update checks, MCP servers, connectors, subagents,
+    every skill, the ask and skill tools, session titles; no save_dir: a session folder of its own made
+    the app-server miss its start) and points the CLI's shell tool at the wrapper below, which drops
+    the key and reads no login profile."""
+    if d.parent.name == "runs" and d.parent.parent.name == ".keryx":
+        ensure_ignored(d.parent.parent)  # .keryx/ ignores itself from its first file on
+    home = _vibe_home_dir(d)
+    home.mkdir(parents=True, exist_ok=True)
+    for entry in home.iterdir():  # everything but the sessions is keryx's to rewrite
+        if entry.name == "logs":
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            shutil.rmtree(entry)
+        else:
+            entry.unlink()
+    lines = ["enable_update_checks = false", "enable_mcp = false", "enable_connectors = false",
+             "enable_subagents = false", 'disabled_skills = ["*"]',
+             'disabled_tools = ["ask_user_question", "skill"]', "", "[session_logging]",
+             "generate_titles = false", "", "[[models]]", f"name = {_toml(provider['model'])}",
+             'provider = "mistral"', "", "[tools.bash]", f"shell = {_toml(str(home / VIBE_SHELL))}"]
+    (home / "config.toml").write_text("\n".join(lines) + "\n")
+    shell = home / VIBE_SHELL
+    shell.write_text(
+        "#!/bin/sh\n"
+        f"unset {VIBE_KEY_ENV}\n"
+        'if [ "$1" = "-lc" ]; then shift; set -- -c "$@"; fi\n'  # the owner's login profile is never read
+        'if [ -x /bin/bash ]; then exec /bin/bash "$@"; else exec /bin/sh "$@"; fi\n')
+    shell.chmod(0o755)
+    return home
+
+
+def vibe_env(base: dict, home: str, key: str) -> dict:
+    """The same guard rails as a codex round (codex_env) without any Codex setting, and in addition
+    every VIBE_* variable of the base dropped (the CLI reads them as settings that outrank its
+    config.toml) and BASH_ENV and ENV dropped (the wrapper runs bash). Then VIBE_HOME and the key —
+    as MISTRAL_API_KEY, in no other variable and in no file — are the CLI's own."""
+    env = {k: v for k, v in codex_env(base, home, None).items()
+           if not k.startswith("VIBE_") and k not in ("CODEX_HOME", CODEX_KEY_ENV, "BASH_ENV", "ENV")}
+    env["VIBE_HOME"] = home
+    env[VIBE_KEY_ENV] = key
+    return env
+
+
+def _sbpl_literal(path: Path) -> str:
+    """One sandbox path rule: the resolved real path, its backslashes and quotes escaped."""
+    text = str(Path(path).resolve()).replace("\\", "\\\\").replace('"', '\\"')
+    return f'(literal "{text}")'
+
+
+def vibe_seal_profile(key_file: Path, home: Path) -> str:
+    """The one sandbox profile every Vibe round runs under: everything allowed, except reading the key
+    file, and renaming the key file, the home's guard files (keryx-shell, config.toml, hooks.toml,
+    .env), the home, or any folder above the key file or the home — a rename is the one way past a
+    path rule. Every path is the resolved real path, so a symlink or a hard link names the same rule;
+    the key itself is never in the profile. /bin/ps (setuid) needs its own allow, or a sandboxed
+    process cannot run it."""
+    key_real = Path(key_file).resolve()
+    home_real = Path(home).resolve()
+    write_paths = [key_real, *(home_real / name for name in (VIBE_SHELL, "config.toml", "hooks.toml", ".env")),
+                   home_real]
+    for path in (key_real, home_real):
+        write_paths += [parent for parent in path.parents if str(parent) != "/"]
+    seen, literals = set(), []
+    for path in write_paths:
+        if str(path) not in seen:
+            seen.add(str(path))
+            literals.append(_sbpl_literal(path))
+    return ("(version 1)(allow default)"
+            f"(deny file-read* {_sbpl_literal(key_real)})"
+            f"(deny file-write* {' '.join(literals)})"
+            '(allow process-exec (literal "/bin/ps") (with no-sandbox))')
+
+
+def vibe_sealed(profile: str, cmd: list[str]) -> list[str]:
+    """The round's command, run inside the macOS sandbox under the profile."""
+    return [VIBE_SANDBOX, "-p", profile, *cmd]
+
+
+def vibe_seal_reason() -> str | None:
+    """None when the macOS sandbox can seal a round here; otherwise one short sentence saying why it
+    cannot: sandbox-exec is not installed (this is not macOS), or a sandbox is already applied to this
+    process and a second one cannot go inside it."""
+    if not os.path.exists(VIBE_SANDBOX):
+        return (f"{VIBE_SANDBOX} is not installed: this machine is not macOS, or the tool is missing"
+                if sys.platform != "darwin" else f"{VIBE_SANDBOX} is not installed on this Mac")
+    try:
+        res = subprocess.run([VIBE_SANDBOX, "-p", "(version 1)(allow default)", "/usr/bin/true"],
+                             capture_output=True, timeout=15, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"{VIBE_SANDBOX} cannot run a command in a sandbox here ({exc.__class__.__name__})"
+    if res.returncode != 0:
+        return f"{VIBE_SANDBOX} cannot apply a sandbox here: one is already applied to this process"
+    return None
+
+
+def _vibe_message_text(event: dict) -> str:
+    return "".join(str(part.get("text") or "") for part in (event.get("content") or [])
+                   if isinstance(part, dict) and part.get("type") == "text")
+
+
+def vibe_outcome(events: list[dict], exit_code: int | None, export: dict | None) -> dict:
+    """Status, session and final text of a Vibe round, from its streaming events and its export.json,
+    in the cli_outcome shape. There is no final result event: the process exits. Exit 0 finished the
+    round and the result is the last assistant message; the session is the first event's, else the
+    export's. An ERROR takes the export's error message when there is one, and a round the CLI
+    stopped early (exit 3) also names the export's outcome word."""
+    export = export if isinstance(export, dict) else {}
+    session = next((e.get("sessionId") for e in events if isinstance(e, dict) and e.get("sessionId")), None)
+    if session is None:
+        session = export.get("session_id")
+    if exit_code == 0:
+        status = "FINISHED"
+    elif exit_code is None:
+        status = "RUNNING"
+    elif exit_code < 0 or exit_code in (130, 137, 143):
+        status = "CANCELLED"
+    else:
+        status = "ERROR"
+    text = next((_vibe_message_text(e) for e in reversed(events)
+                 if isinstance(e, dict) and e.get("type") == "message" and e.get("role") == "assistant"), "")
+    if status == "ERROR":
+        error = export.get("error")
+        message = str(error.get("message") or "") if isinstance(error, dict) else ""
+        if message:
+            text = message
+        if exit_code == 3 and export.get("outcome"):
+            text = (text + "\n" if text else "") + str(export["outcome"])
+    return {"status": status, "session_id": session, "result": text, "durationMs": None, "exit": exit_code}
+
+
+def vibe_limit(export: dict | None, at: dt.datetime | None = None) -> dict | None:
+    """The usage limit a Vibe round ran into, from its export's error code only (the message is never
+    parsed: another runner's words can quote it). A spent Vibe allowance (usage_limit, HTTP 402) lasts
+    until the first of the next month after `at`; a rate limit (429) ten minutes."""
+    error = export.get("error") if isinstance(export, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if code == "usage_limit":
+        return {"kind": "allowance",
+                "resetsAt": _stamp(_first_of_next_month(at or dt.datetime.now(dt.timezone.utc))),
+                "resetsIn": None}
+    if code == "rate_limit":
+        return {"kind": "rate", "resetsAt": None, "resetsIn": "10 minutes"}
+    return None
+
+
+def _read_vibe_export(r: Path) -> dict | None:
+    """The round's export.json, the CLI's own record of its outcome, session, usage and error. A round
+    killed before the CLI wrote it, or one whose export is not JSON, reads as None."""
+    try:
+        export = json.loads((r / "vibe" / "export.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return export if isinstance(export, dict) else None
+
+
+def _round_is_vibe(r: Path) -> bool:
+    """True when the run that owns this round folder was started on a Vibe provider."""
+    try:
+        agent = json.loads((r.parent.parent / "agent.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(agent, dict) and agent.get("runnerKind") == "vibe"
+
+
 # ---------------------------------------------------------------- executor ladder + gates (tested)
 
 # The executors a person may have, in the order to try them: cli = Cursor CLI, glm = GLM Coding Plan,
@@ -1354,9 +1574,16 @@ def _round_is_codex(r: Path) -> bool:
 
 
 def round_usage_limit(r: Path) -> dict | None:
-    """The usage limit a finished round ran into, from its own report (result.md, stderr.log) only: the event
-    log can quote a limit message from a file the executor read. Codex's 402 and 429 wording counts only
-    for a round whose runnerKind is codex."""
+    """The usage limit a finished round ran into. A Vibe round reads its own export.json (stamped with
+    the export file's time) and nothing else: the event log can quote a limit message from a file the
+    executor read. Every other round reads its report (result.md, stderr.log) only, and Codex's 402
+    and 429 wording counts only for a round whose runnerKind is codex."""
+    if _round_is_vibe(r):
+        export = _read_vibe_export(r)
+        if export is None:
+            return None
+        written = dt.datetime.fromtimestamp((r / "vibe" / "export.json").stat().st_mtime, dt.timezone.utc)
+        return vibe_limit(export, written)
     codex = _round_is_codex(r)
     texts = []
     for name in ("result.md", "stderr.log"):
@@ -1512,6 +1739,22 @@ def _validated_providers(path: Path, providers: object) -> dict:
             raise LoopError(f'{where} "runner" must be one of: {", ".join(PROVIDER_RUNNERS)}')
         if "key" in spec:
             raise LoopError(f'{where} names a key file (keyFile), never a key ("key")')
+        if spec.get("runner") == "vibe":
+            for setting in ("baseUrl", "codexHome", "codexConfig"):
+                if setting in spec:
+                    raise LoopError(f'{where} names "{setting}", a codex provider\'s setting; a Vibe provider '
+                                    "needs keyFile, model and the optional effort")
+            if not isinstance(spec.get("keyFile"), str) or not spec["keyFile"].strip():
+                raise LoopError(f'{where} needs "keyFile" as a path holding the API key')
+            if not isinstance(spec.get("model"), str) or not spec["model"].strip():
+                raise LoopError(f'{where} needs "model" as the model id to run')
+            if spec.get("effort") is not None and not isinstance(spec["effort"], str):
+                raise LoopError(f'{where} "effort" must be a string (the model\'s thinking level)')
+            entry = {"runner": "vibe", "keyFile": spec["keyFile"], "model": spec["model"]}
+            if spec.get("effort") is not None:
+                entry["effort"] = spec["effort"]
+            out[name] = entry
+            continue
         login = "codexHome" in spec
         if login:
             if "baseUrl" in spec or "keyFile" in spec:
@@ -2522,8 +2765,8 @@ def tool_calls(event: dict) -> list[tuple[str, str, str]]:
 
 def cli_summary(event: dict) -> str | None:
     """One progress line for a CLI stream-json event (https://cursor.com/docs/cli/reference/output-format),
-    or for a `codex exec --json` event: init with the thread id, a tool line per command_execution item and
-    a result line for the turn."""
+    for a `codex exec --json` event, or for a Vibe streaming event: init with the thread id, a tool
+    line per command_execution or effect event and a result line for the turn."""
     kind = event.get("type")
     if kind == "thread.started":
         return f"init  thread={event.get('thread_id')}"
@@ -2558,6 +2801,11 @@ def cli_summary(event: dict) -> str | None:
                 inp = part.get("input") or {}
                 detail = inp.get("command") or inp.get("file_path") or inp.get("pattern") or inp.get("path") or ""
                 return f"tool  {part.get('name')} {str(detail)[:140]}".rstrip()
+    if kind == "effect":  # the Mistral Vibe CLI: one JSON object per finished tool call
+        detail = event.get("detail") or {}
+        inp = detail.get("input") or {}
+        what = inp.get("command") or inp.get("filePath") or ""
+        return f"tool  {detail.get('toolName') or 'tool'} {str(what)[:140]}".rstrip()
     if kind == "result":
         return f"result {event.get('subtype')} error={event.get('is_error')} in {event.get('duration_ms')} ms"
     return None
@@ -2733,8 +2981,8 @@ def disable_mcp(workspace: str) -> list[str]:
 
 
 def _codex_provider(agent: dict, environ: dict) -> dict:
-    """The declared provider a codex round runs on, re-read at every launch (a follow-up picks up a rotated
-    key file or endpoint); the runner names it and runnerKind says codex."""
+    """The declared provider a provider round runs on (codex or vibe), re-read at every launch (a
+    follow-up picks up a rotated key file or endpoint); the runner names it and runnerKind says which."""
     providers = load_config(environ).get("providers") or {}
     provider = providers.get(agent.get("runner"))
     if not provider:
@@ -3111,7 +3359,13 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
         return
     try:
         after = None
-        if agent.get("runnerKind") in PROVIDER_RUNNERS:
+        if agent.get("runnerKind") == "vibe":
+            export = _read_vibe_export(r)
+            usage = export.get("usage") if isinstance(export, dict) else None
+            if isinstance(usage, dict):
+                # The export's usage is this round's own token count, even on a resumed session.
+                events = [{"type": "turn.completed", "usage": usage}]
+        elif agent.get("runnerKind") == "codex":
             provider = _codex_provider(agent, environ)
             if is_login_provider(provider):
                 after = read_codex_meter(codex_login_home(provider, environ), environ)
@@ -3147,6 +3401,24 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
 
 
 def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
+    if agent.get("runnerKind") == "vibe":
+        environ = dict(os.environ)
+        provider = _codex_provider(agent, environ)
+        if mode == "plan":
+            raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
+        seal_reason = vibe_seal_reason()
+        if seal_reason is not None:
+            raise LoopError("the Vibe runner seals its key file with the macOS sandbox, and it cannot be "
+                            f"used here: {seal_reason}")
+        home = write_vibe_home(d, provider)  # rebuilt for every launch, planted files gone
+        key = codex_key(provider, environ)
+        profile = vibe_seal_profile(codex_key_file(provider, environ), home)
+        cmd = vibe_sealed(profile, vibe_command(agent["model"], str(r / "prompt.md"), str(r / "vibe"),
+                                                agent.get("sessionId"), provider.get("effort")))
+        env = vibe_env(environ, str(home), key)
+        env.update(agent.get("env") or {})
+        agent["configDir"] = str(home)
+        return _spawn(r, agent, cmd, env, mode, "none (sandbox-sealed Vibe CLI)")
     if agent.get("runnerKind") in PROVIDER_RUNNERS:
         environ = dict(os.environ)
         provider = _codex_provider(agent, environ)
@@ -3353,6 +3625,8 @@ def cmd_preflight(args) -> int:
     if runner == "glm":
         return _preflight_glm()
     if provider is not None:
+        if provider.get("runner") == "vibe":
+            return _preflight_vibe(runner, provider)
         return _preflight_codex(runner, provider)
     if runner == "cli":
         env = cli_env(dict(os.environ))
@@ -3563,6 +3837,68 @@ def _preflight_codex(name: str, provider: dict) -> int:
     return 1 if problems else 0
 
 
+def _preflight_vibe(name: str, provider: dict) -> int:
+    """A Vibe provider's preflight: uvx (which runs the pinned CLI), a usable macOS sandbox, the key
+    file present and private, and one sealed one-turn probe, in a temporary folder with a home of its
+    own, that answered KERYX_OK. Prints the model and the pinned CLI, never the key."""
+    problems = 0
+    found = subprocess.run(["sh", "-c", "command -v uvx"], capture_output=True, text=True)
+    if found.returncode != 0:
+        print("FAIL  `uvx` not found: install uv (https://docs.astral.sh/uv/), which runs the pinned "
+              "Mistral Vibe CLI")
+        return 1
+    print(f"ok    uvx at {found.stdout.strip()}")
+    reason = vibe_seal_reason()
+    if reason is not None:
+        print(f"FAIL  {reason}")
+        return 1
+    environ = dict(os.environ)
+    try:
+        key = codex_key(provider, environ)
+    except LoopError as exc:
+        print(f"FAIL  {exc}")
+        return 1
+    print("ok    provider key found (not shown)")
+    key_file = codex_key_file(provider, environ)
+    if key_file.is_file() and key_file.stat().st_mode & 0o077:
+        print(f"WARN  {key_file} is readable by others: chmod 600 it")
+        problems += 1
+    print(f"ok    model {provider['model']} through the pinned Mistral Vibe CLI ({VIBE_PIN})")
+    print(f"ok    worktrees go to {worktree_path('example').parent}/{name}-<slug>, branches {name}/<slug>")
+    with tempfile.TemporaryDirectory() as tmp:  # the probe's own folder, thrown away with it
+        home = write_vibe_home(Path(tmp), provider)
+        prompt = Path(tmp) / "prompt.md"
+        prompt.write_text("Reply with exactly: KERYX_OK\n")
+        out_dir = Path(tmp) / "out"
+        cmd = vibe_sealed(vibe_seal_profile(key_file, home),
+                          vibe_probe_command(provider["model"], provider.get("effort"),
+                                             str(prompt), str(out_dir)))
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, env=vibe_env(environ, str(home), key),
+                                 cwd=tmp, timeout=300, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            print("FAIL  probe run did not answer within 300s")
+            return problems + 1
+        events = []
+        for line in res.stdout.splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+        try:
+            export = json.loads((out_dir / "export.json").read_text())
+        except (OSError, ValueError):
+            export = None
+        outcome = vibe_outcome(events, res.returncode, export if isinstance(export, dict) else None)
+        if outcome["status"] == "FINISHED" and "KERYX_OK" in outcome["result"]:
+            print(f"ok    probe run answered {outcome['result'][:30]!r}")
+        else:
+            detail = outcome["result"] or res.stderr or res.stdout or ""
+            print(f"FAIL  probe run: exit {res.returncode}, {outcome['status']}: {redact(str(detail)[-300:])}")
+            problems += 1
+    return 1 if problems else 0
+
+
 def _detect_executors() -> None:
     """One line per executor: can this machine run it? Keys are looked up, never printed."""
     print("subagent  yes  always available")
@@ -3593,6 +3929,20 @@ def _detect_executors() -> None:
         print(f"provider  no  {exc}")
         providers = {}
     for name, provider in providers.items():
+        if provider.get("runner") == "vibe":
+            missing = []
+            if subprocess.run(["sh", "-c", "command -v uvx"], capture_output=True, text=True).returncode != 0:
+                missing.append("uvx not installed")
+            try:
+                codex_key(provider, environ)
+            except LoopError as exc:
+                missing.append(str(exc))
+            reason = vibe_seal_reason()
+            if reason is not None:
+                missing.append(reason)
+            state = "usable: uvx, the key file and the macOS sandbox" if not missing else ", ".join(missing)
+            print(f"{name}  {'yes' if not missing else 'no'}  {state}")
+            continue
         installed = subprocess.run(["sh", "-c", "command -v codex"], capture_output=True, text=True).returncode == 0
         if is_login_provider(provider):
             home = codex_login_home(provider, environ)
@@ -4195,6 +4545,7 @@ def cmd_create(args) -> int:
             raise LoopError("--param and --image are cloud-runner options")
         glm = runner == "glm"
         sub = runner == "subagent"
+        vibe = provider is not None and provider.get("runner") == "vibe"
         model = args.model or (provider["model"] if provider else
                                "sonnet" if sub else DEFAULT_GLM_MODEL if glm else DEFAULT_CLI_MODEL)
         read_prompt(args.prompt_file)
@@ -4203,6 +4554,7 @@ def cmd_create(args) -> int:
         if args.dry_run:
             shown = (f"keryx:executor with worktree {wt}" if sub
                      else glm_command(model, "<prompt>", None, args.mode, str(glm_config_dir(d) / "settings.json")) if glm
+                     else vibe_command(model, "<prompt>", "<out-dir>", None, (provider or {}).get("effort")) if vibe
                      else codex_command(model, "<prompt>", None, args.mode, (provider or {}).get("effort")) if provider
                      else cli_command(model, str(wt), "<prompt>", None, args.mode))
             print(json.dumps({"runner": runner, "worktree": str(wt), "branch": branch, "base": start,
@@ -4212,7 +4564,15 @@ def cmd_create(args) -> int:
         if glm:
             glm_env(dict(os.environ), "")  # no key, or a wrong endpoint: fail before a worktree exists
         login_home = None
-        if provider and is_login_provider(provider):
+        if vibe:
+            if args.mode == "plan":
+                raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
+            codex_key(provider, dict(os.environ))  # no key file: fail before a worktree exists
+            seal_reason = vibe_seal_reason()
+            if seal_reason is not None:
+                raise LoopError("the Vibe runner seals its key file with the macOS sandbox, and it cannot be "
+                                f"used here: {seal_reason}")
+        elif provider and is_login_provider(provider):
             login_home = codex_login_check(runner, provider, dict(os.environ))  # no login: fail before a worktree
         elif provider:
             codex_key(provider, dict(os.environ))  # no key file: fail before a worktree exists
@@ -4250,14 +4610,16 @@ def cmd_create(args) -> int:
                  "createdAt": now(), "env": extra_env,
                  "configDir": str(write_glm_config(d) if glm else
                                   login_home if login_home else
+                                  write_vibe_home(d, provider) if vibe else
                                   write_codex_home(d, provider) if provider else write_cli_config(d))}
         if provider:
-            agent["runnerKind"] = "codex"
+            agent["runnerKind"] = provider["runner"]
         save_json(d / "agent.json", agent)
         r = new_round(d, args.prompt_file)
         pid = cli_launch(d, r, agent, read_prompt(args.prompt_file), args.mode)
         _reserve_round(d, runner, read_prompt(args.prompt_file), environ)
         who = (f"{runner} (codex exec on {provider['model']} with the ChatGPT login in {login_home})" if login_home
+               else f"{runner} (the Mistral Vibe CLI on {provider['model']})" if vibe
                else f"{runner} (codex exec on {provider['model']} at {provider['baseUrl']})" if provider
                else "GLM (Claude Code on the GLM Coding Plan)" if glm else "Cursor CLI")
         append_log(d, "dispatch", f"run {r.name}: started {who} ({args.mode} mode, model {model})", "keryx create",
@@ -4374,9 +4736,12 @@ def _wait_cli(d: Path, args) -> int:
     r = current_round(d)
     run = json.loads((r / "run.json").read_text())
     pid, events_path, exit_file = run["pid"], r / "events.ndjson", r / "exit.code"
-    codex = agent.get("runnerKind") in PROVIDER_RUNNERS
-    # Codex ends a turn with turn.completed or turn.failed where the CLIs send one `result` event.
-    result_types = ("turn.completed", "turn.failed") if codex else ("result",)
+    codex = agent.get("runnerKind") == "codex"
+    vibe = agent.get("runnerKind") == "vibe"
+    # Codex ends a turn with turn.completed or turn.failed where the CLIs send one `result` event; a
+    # Vibe round has no result event at all — the process exits — so only the exit, the silence
+    # clock and the timeout end it.
+    result_types = ("turn.completed", "turn.failed") if codex else () if vibe else ("result",)
     deadline = time.monotonic() + args.timeout
     offset = 0
     timed_out = is_stalled = lingered = False
@@ -4441,7 +4806,8 @@ def _wait_cli(d: Path, args) -> int:
         last = next((e for e in reversed(events_all) if e.get("type") in result_types), {})
         code = (0 if last.get("type") != "turn.failed" and not last.get("is_error") else 1) if codex \
             else (0 if not last.get("is_error") else 1)
-    outcome = codex_outcome(events_all, code) if codex else cli_outcome(events_all, code)
+    outcome = (vibe_outcome(events_all, code, _read_vibe_export(r)) if vibe
+               else codex_outcome(events_all, code) if codex else cli_outcome(events_all, code))
     if timed_out:
         outcome["status"] = "CANCELLED"
     if is_stalled:
