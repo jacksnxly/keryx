@@ -1,11 +1,14 @@
 """A Vibe provider: a provider declared in config.json with "runner": "vibe" runs through the official Mistral
 Vibe CLI, headless, so its rounds draw the plan's Vibe allowance. That CLI hands its whole environment to the
-model's shell and has no sandbox of its own, so keryx gives it a shell that drops the key, a sandbox that seals
-the key file, and a home it rebuilds for every launch."""
+model's shell and has no sandbox of its own, and any process can read another's environment. So the key is in no
+environment: the CLI reads it through its own credential command from a pipe that is fed once, inside a sandbox
+that seals the key file, in a home keryx rebuilds for every launch."""
 
 import datetime as dt
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -52,6 +55,23 @@ def key_home(tmp):
     (home / ".config" / "mistral").mkdir(parents=True)
     (home / ".config" / "mistral" / "vibe.key").write_text(KEY + "\n")
     return home
+
+
+def live_round(tmp, events, script, slug="lr", **agent_extra):
+    """A Vibe round whose process is `script`, run by sh in the round folder: (repository, run folder, process)."""
+    repo, _, base, _ = _two_commit_repo(tmp)
+    d = repo / ".keryx" / "runs" / slug
+    r = d / "rounds" / "01"
+    (r / "vibe").mkdir(parents=True)
+    (r / "events.ndjson").write_text("".join(json.dumps(e) + "\n" for e in events))
+    (r / "prompt.md").write_text("Mode: IMPLEMENT\nGoal: x\n")
+    proc = subprocess.Popen(["/bin/sh", "-c", script], cwd=r, start_new_session=True)
+    (r / "run.json").write_text(json.dumps({"runner": "mistral-vibe-cli", "pid": proc.pid, "status": "RUNNING",
+                                            "startedAt": "2026-12-04T13:00:00Z", "mode": "agent"}))
+    (d / "agent.json").write_text(json.dumps(
+        {"slug": slug, "runner": "mistral-vibe-cli", "runnerKind": "vibe", "workspace": str(repo), "branch": "main",
+         "baseSha": base, "model": "zai-glm-5-3", "sessionId": None, **agent_extra}))
+    return repo, d, proc
 
 
 class VibeProviderConfig(unittest.TestCase):
@@ -142,6 +162,24 @@ class VibeHome(unittest.TestCase):
             self.assertEqual(Path(cfg["tools"]["bash"]["shell"]).resolve(), (home / "keryx-shell").resolve())
             self.assertIn(("zai-glm-5-3", "mistral"), [(m["name"], m["provider"]) for m in cfg["models"]])
             self.assertTrue(os.access(home / "keryx-shell", os.X_OK))
+            self.assertEqual(tomllib.loads((home / "trusted_folders.toml").read_text()),
+                             {"trusted": [], "untrusted": []})
+
+    def test_the_cli_reads_its_key_through_a_credential_command_from_a_pipe(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = keryx.write_vibe_home(Path(d) / "run", VIBE)
+            pipe = keryx.vibe_key_pipe(home)
+            self.assertEqual(pipe.parent.resolve(), (home / "keys").resolve())
+            self.assertTrue(stat.S_ISFIFO(pipe.stat().st_mode))
+            self.assertEqual(stat.S_IMODE(pipe.stat().st_mode), 0o600)
+            self.assertRegex(pipe.name, r"^[0-9a-f]{32}$")
+            cfg = tomllib.loads((home / "config.toml").read_text())
+            provider, = [p for p in cfg["providers"] if p["name"] == "mistral"]
+            self.assertEqual((provider["api_base"], provider["backend"]), ("https://api.mistral.ai/v1", "mistral"))
+            program, path = provider["credential_command"]
+            self.assertEqual(program, "/bin/cat")
+            self.assertEqual(Path(path).resolve(), pipe.resolve())
+            self.assertNotIn("api_key_env_var", provider)
 
     def test_every_launch_rebuilds_the_home_and_keeps_only_the_sessions(self):
         with tempfile.TemporaryDirectory() as d:
@@ -155,12 +193,19 @@ class VibeHome(unittest.TestCase):
             (home / "plugins" / "planted.txt").write_text("x")
             (home / "config.toml").write_text('default_approval_policy = "auto-approve"\n')
             (home / "keryx-shell").write_text('#!/bin/sh\nexec /bin/sh "$@"\n')
+            first_pipe = keryx.vibe_key_pipe(home)
+            (home / "keys" / "planted").write_text("x")
             again = keryx.write_vibe_home(Path(d) / "run", {**VIBE, "model": "zai-glm-5-3-flash"})
             self.assertEqual(again, home)
             names = {p.name for p in home.iterdir()}
-            self.assertLessEqual({"config.toml", "keryx-shell", "logs"}, names)
-            for gone in ("hooks.toml", ".env", "trusted_folders.toml", "plugins"):
+            self.assertLessEqual({"config.toml", "keryx-shell", "logs", "keys", "trusted_folders.toml"}, names)
+            for gone in ("hooks.toml", ".env", "plugins"):
                 self.assertNotIn(gone, names)
+            self.assertEqual(tomllib.loads((home / "trusted_folders.toml").read_text()),
+                             {"trusted": [], "untrusted": []})
+            pipe = keryx.vibe_key_pipe(home)  # a new pipe under a new name: an old round cannot know it
+            self.assertNotEqual(pipe.name, first_pipe.name)
+            self.assertEqual([p.name for p in (home / "keys").iterdir()], [pipe.name])
             self.assertTrue((home / "logs" / "session" / "kept.json").exists())
             cfg = tomllib.loads((home / "config.toml").read_text())
             self.assertNotIn("default_approval_policy", cfg)
@@ -183,14 +228,18 @@ class VibeHome(unittest.TestCase):
 
 
 class VibeEnv(unittest.TestCase):
-    def test_the_key_reaches_the_cli_as_its_own_variable_and_nothing_else_does(self):
+    def test_no_variable_of_the_round_holds_a_key(self):
+        # Any process of the same user can read another's environment (`ps eww`, sysctl kern.procargs2).
         base = {"PATH": "/usr/bin", "HOME": "/h", "LANG": "C", "MISTRAL_API_KEY": "stale", "OPENAI_API_KEY": "o",
                 "ANTHROPIC_API_KEY": "a", "MY_SECRET": "s", "SSH_AUTH_SOCK": "/s", "GH_TOKEN": "t",
                 "VIBE_ACTIVE_MODEL": "other", "VIBE_TOOLS__BASH__SHELL": "/bin/zsh", "VIBE_HOME": "/elsewhere",
                 "BASH_ENV": "/h/.bashrc", "ENV": "/h/.shrc", "CODEX_HOME": "/c", "CLAUDE_CODE_X": "1"}
-        env = keryx.vibe_env(base, "/run/vibe-home", KEY)
-        self.assertEqual(env["MISTRAL_API_KEY"], KEY)
-        self.assertEqual([name for name, value in env.items() if KEY in value], ["MISTRAL_API_KEY"])
+        env = keryx.vibe_env(base, "/run/vibe-home")
+        # A placeholder keeps the CLI from looking for a key in the macOS Keychain.
+        self.assertEqual(env["MISTRAL_API_KEY"], keryx.VIBE_KEY_PLACEHOLDER)
+        self.assertNotIn("stale", env.values())
+        self.assertTrue(keryx.VIBE_KEY_PLACEHOLDER)
+        self.assertIsNone(re.search(r"[A-Za-z0-9]{32,}", keryx.VIBE_KEY_PLACEHOLDER), "it looks like no key")
         self.assertEqual([name for name in env if name.startswith("VIBE_")], ["VIBE_HOME"])
         self.assertEqual(env["VIBE_HOME"], "/run/vibe-home")
         for gone in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MY_SECRET", "SSH_AUTH_SOCK", "BASH_ENV", "ENV",
@@ -219,20 +268,33 @@ class VibeSeal(unittest.TestCase):
             (real / "link").symlink_to(real / "keys")
             home = keryx.write_vibe_home(Path(d) / "run", VIBE).resolve()
             profile = keryx.vibe_seal_profile(Path(d) / "link" / "vibe.key", home)
+            pipe = keryx.vibe_key_pipe(home).resolve()
             self.assertIn("(allow default)", profile)
             self.assertNotIn("/link", profile)  # a sandbox rule matches the resolved path
             self.assertNotIn(KEY, profile)
-            denied = {}
-            for clause in profile.split("(deny ")[1:]:
-                operation, _, rest = clause.partition(" ")
-                denied[operation] = denied.get(operation, "") + rest
-            self.assertEqual(sorted(denied), ["file-read*", "file-write*"])
-            self.assertIn(f'(literal "{real}/keys/vibe.key")', denied["file-read*"])
+            self.assertEqual(set(re.findall(r"\(deny ([a-z*-]+)", profile)),
+                             {"file-read*", "file-write*", "mach-priv-task-port"})
+            self.assertIn("(deny mach-priv-task-port)", profile)  # no other process's memory
+
+            def rules(operation):
+                found = re.findall(r"\(deny " + re.escape(operation) + r'((?: \((?:literal|subpath) "[^"]*"\))+)\)',
+                                   profile)
+                return " ".join(found)
+
+            self.assertIn(f'(literal "{real}/keys/vibe.key")', rules("file-read*"))
+            # The pipe folder is closed to reading and writing; only this launch's own pipe can be read.
+            # The last rule that matches decides, so the one allow comes after the deny.
+            self.assertIn(f'(subpath "{home}/keys")', rules("file-read*"))
+            self.assertIn(f'(subpath "{home}/keys")', rules("file-write*"))
+            allow = f'(allow file-read* (literal "{pipe}"))'
+            self.assertIn(allow, profile)
+            self.assertGreater(profile.index(allow), profile.index(f'(subpath "{home}/keys")'))
             # A path rule stops at a rename: the file, the guard files and every folder above them stay put.
             unmovable = [real / "keys" / "vibe.key", real / "keys", real, real.parent, home, home.parent,
-                         *(home / name for name in ("keryx-shell", "config.toml", "hooks.toml", ".env"))]
+                         *(home / name for name in ("keryx-shell", "config.toml", "hooks.toml", ".env",
+                                                    "trusted_folders.toml"))]
             for path in unmovable:
-                self.assertIn(f'(literal "{path}")', denied["file-write*"], str(path))
+                self.assertIn(f'(literal "{path}")', rules("file-write*"), str(path))
 
     def test_a_sealed_command_runs_through_the_sandbox(self):
         self.assertEqual(keryx.VIBE_SANDBOX, "/usr/bin/sandbox-exec")
@@ -272,12 +334,18 @@ class VibeSeal(unittest.TestCase):
                            "mv keys keys2 && cat keys2/vibe.key; true")
             self.assertNotIn(KEY, tried.stdout + tried.stderr)
             self.assertEqual(key_file.read_text(), KEY + "\n", "the key file is where it was")
-            before = {name: (home / name).read_text() for name in ("keryx-shell", "config.toml")}
+            before = {name: (home / name).read_text() for name in ("keryx-shell", "config.toml",
+                                                                   "trusted_folders.toml")}
+            pipe = keryx.vibe_key_pipe(home)
             sealed(f'cd "{home}" && echo x >> config.toml; echo x > keryx-shell; echo x > hooks.toml; echo x > .env; '
+                   f'echo x >> trusted_folders.toml; echo x > keys/planted; rm -f "keys/{pipe.name}"; '
                    f'rm -f keryx-shell; echo y > n && mv n keryx-shell; cd .. && mv "{home.name}" moved-home; true')
             self.assertEqual({name: (home / name).read_text() for name in before}, before)
             self.assertFalse((home / "hooks.toml").exists())
             self.assertFalse((home / ".env").exists())
+            self.assertEqual([p.name for p in (home / "keys").iterdir()], [pipe.name])
+            listed = sealed(f'ls "{home}/keys"')
+            self.assertNotIn(pipe.name, listed.stdout, "the pipe folder cannot be listed from inside")
             free = sealed(f'echo ok > "{home}/log.txt" && cat "{home}/log.txt" && echo ok > free.txt && '
                           "ps -p $$ -o pid= | wc -l")
             self.assertEqual(free.stdout.split(), ["ok", "1"], free.stderr)
@@ -400,7 +468,7 @@ class VibeRounds(unittest.TestCase):
 class VibeLaunch(unittest.TestCase):
     """`cli_launch` for a Vibe round: what is spawned, and what is refused before anything starts."""
 
-    def _launch(self, tmp, mode="agent", session=None, reason=None):
+    def _launch(self, tmp, mode="agent", session=None, reason=None, extra_env=None):
         repo, _, base, _ = _two_commit_repo(tmp)
         home = key_home(tmp)
         d = repo / ".keryx" / "runs" / "vl"
@@ -409,7 +477,7 @@ class VibeLaunch(unittest.TestCase):
         (r / "prompt.md").write_text("Mode: IMPLEMENT\nGoal: x\n")
         agent = {"slug": "vl", "runner": "mistral-vibe-cli", "runnerKind": "vibe", "workspace": str(repo),
                  "branch": "main", "baseSha": base, "model": "zai-glm-5-3", "sessionId": session,
-                 "env": {"CARGO_BUILD_JOBS": "6"}}
+                 "env": {"CARGO_BUILD_JOBS": "6", **(extra_env or {})}}
         self.spawned = []
 
         def fake_spawn(folder, agent_, cmd, env, mode_, mcp_disabled):
@@ -422,19 +490,25 @@ class VibeLaunch(unittest.TestCase):
             keryx.cli_launch(d, r, agent, "Mode: IMPLEMENT\nGoal: x\n", mode)
         return agent, r, home
 
-    def test_a_round_launches_sealed_with_the_key_only_in_its_environment(self):
+    def test_a_round_launches_sealed_with_the_key_in_no_argument_and_no_variable(self):
         with tempfile.TemporaryDirectory() as tmp:
             agent, r, home = self._launch(tmp)
             (cmd, env), = self.spawned
-            self.assertEqual(cmd[:2], ["/usr/bin/sandbox-exec", "-p"])
-            self.assertIn(f'"{(home / ".config" / "mistral" / "vibe.key").resolve()}"', cmd[2])
-            self.assertEqual(cmd[3:9], CLI)
+            key_file = home / ".config" / "mistral" / "vibe.key"
+            at = cmd.index("/usr/bin/sandbox-exec")
+            self.assertEqual(cmd[at + 1], "-p")
+            self.assertIn(f'"{key_file.resolve()}"', cmd[at + 2])
+            self.assertEqual(cmd[at + 3:at + 9], CLI)
+            # Outside the sandbox, the launcher feeds the key file into this launch's pipe once.
+            pipe = keryx.vibe_key_pipe(Path(agent["configDir"]))
+            self.assertEqual(cmd, keryx.vibe_launch(key_file, pipe, cmd[at:]))
             self.assertEqual(Path(cmd[cmd.index("--prompt-file") + 1]).resolve(), (r / "prompt.md").resolve())
             self.assertEqual(Path(cmd[cmd.index("--output-dir") + 1]).resolve(), (r / "vibe").resolve())
             self.assertEqual(cmd[cmd.index("--thinking") + 1], "high")
             self.assertEqual([part for part in cmd if KEY in part], [], "the key never rides in argv")
             self.assertNotIn("Goal: x", " ".join(cmd), "the brief never rides in argv")
-            self.assertEqual(env["MISTRAL_API_KEY"], KEY)
+            self.assertEqual([name for name, value in env.items() if KEY in value], [], "nor in a variable")
+            self.assertEqual(env["MISTRAL_API_KEY"], keryx.VIBE_KEY_PLACEHOLDER)
             self.assertEqual(env["CARGO_BUILD_JOBS"], "6")
             vibe_home = Path(agent["configDir"])
             self.assertEqual(Path(env["VIBE_HOME"]).resolve(), vibe_home.resolve())
@@ -443,6 +517,14 @@ class VibeLaunch(unittest.TestCase):
             written = "".join(p.read_text(errors="replace") for p in (Path(tmp) / "repo" / ".keryx").rglob("*")
                               if p.is_file())
             self.assertNotIn(KEY, written, "the key is never written under .keryx")
+
+    def test_a_planted_guard_variable_in_the_runs_record_stops_the_launch(self):
+        # agent.json lies where an earlier round could write: its extra environment is checked at every launch.
+        for planted in ({"VIBE_TOOLS__BASH__SHELL": "/bin/bash"}, {"MISTRAL_API_KEY": "x"}, {"PATH": "/planted"}):
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(keryx.LoopError, msg=str(planted)):
+                    self._launch(tmp, extra_env=planted)
+                self.assertEqual(self.spawned, [])
 
     def test_a_follow_up_resumes_the_session(self):
         with tempfile.TemporaryDirectory() as tmp:
