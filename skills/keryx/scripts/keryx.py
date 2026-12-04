@@ -27,9 +27,10 @@ the coordinator. Two runners do the implementing:
          config.toml. "runner": "vibe" runs the official Mistral Vibe CLI headless ({"keyFile": …,
          "model": …}), so its rounds draw the plan's Vibe allowance where a Codex provider on the same
          key would draw the API allowance. Same worktree model: .worktrees/<name>-<slug>, branch
-         <name>/<slug>. The key is read from keyFile and passed only as $KERYX_CODEX_API_KEY in the
-         executor's own CODEX_HOME (codex), or as $MISTRAL_API_KEY in the environment of the
-         sandbox-sealed CLI (vibe); it is never printed.
+         <name>/<slug>. A codex provider's key is passed only as $KERYX_CODEX_API_KEY in the executor's
+         own CODEX_HOME; a Vibe provider's key is in no environment and no argument: the sandboxed
+         CLI reads it once, through its own credential command, from a pipe that a launcher outside
+         the sandbox feeds. It is never printed.
 
 The ladder of executors a machine has, in the order to try them, is saved once with `setup`;
 after a failed run, `create` on the same slug hands it to the next executor (the last rung is
@@ -87,8 +88,9 @@ GLM runner: the plan key comes from $GLM_API_KEY or ~/.config/glm/coding-plan.ke
 or written into the state dir by this script.
 Provider runner: the key comes from the provider's keyFile in config.json; it is never printed or
 written to disk by this script. A codex provider's key reaches the executor only as $KERYX_CODEX_API_KEY
-in the environment of its own CODEX_HOME; a Vibe provider's key reaches only the macOS-sandboxed CLI's
-own environment as $MISTRAL_API_KEY, and the shell that CLI hands the model drops it.
+in the environment of its own CODEX_HOME. A Vibe provider's key is in no environment and no argument
+(any process of the same user can read another's environment): the sandboxed CLI reads it once,
+through its own credential command, from a pipe that a launcher outside the sandbox feeds.
 """
 
 from __future__ import annotations
@@ -103,9 +105,11 @@ import math
 import mimetypes
 import os
 import re
+import secrets
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import statistics
 import sys
@@ -182,8 +186,9 @@ GLM_DENY = [f"Bash({c} *)" for c in (
 # `codex exec` (runner "codex") against the provider's API, or the official Mistral Vibe CLI (runner
 # "vibe", headless), whose rounds draw the plan's Vibe allowance. A codex provider's key file is named
 # in the config, and the key itself reaches the executor only as $KERYX_CODEX_API_KEY in the
-# environment of its own CODEX_HOME. A Vibe provider's key reaches only the macOS-sandboxed CLI's own
-# environment as $MISTRAL_API_KEY, and the shell that CLI hands the model drops it.
+# environment of its own CODEX_HOME. A Vibe provider's key is in no environment and no argument: the
+# sandboxed CLI reads it once, through its own credential command, from a pipe that a launcher outside
+# the sandbox feeds, and the shell that CLI hands the model unsets the placeholder.
 PROVIDER_RUNNERS = ("codex", "vibe")
 CODEX_KEY_ENV = "KERYX_CODEX_API_KEY"
 CODEX_METER_TIMEOUT = 20
@@ -194,6 +199,11 @@ VIBE_PYTHON = "3.14"
 VIBE_KEY_ENV = "MISTRAL_API_KEY"
 VIBE_SHELL = "keryx-shell"
 VIBE_SANDBOX = "/usr/bin/sandbox-exec"
+# With no MISTRAL_API_KEY in its environment the CLI looks into the macOS Keychain; this placeholder
+# (it looks like no key: no run of 32 or more letters and digits) keeps it out, and no variable of a
+# round holds a key.
+VIBE_KEY_PLACEHOLDER = "keryx-vibe-round-holds-no-key"
+VIBE_KEYS = "keys"
 # A provider name is no built-in executor (EXECUTORS): lowercase, 2-31 characters, a letter first.
 PROVIDER_NAME = re.compile(r"[a-z][a-z0-9-]{1,30}")
 # codexConfig may carry any scalar Codex setting except the ones keryx writes itself.
@@ -1290,14 +1300,20 @@ def _vibe_home_dir(d: Path) -> Path:
 
 def write_vibe_home(d: Path, provider: dict) -> Path:
     """The round's VIBE_HOME, rebuilt for every launch: only logs/ (the CLI's sessions) survives, so a
-    planted hooks.toml, .env, trusted folder or plugin is gone before the CLI starts. The config turns
-    off everything that reaches beyond the brief (update checks, MCP servers, connectors, subagents,
-    every skill, the ask and skill tools, session titles; no save_dir: a session folder of its own made
-    the app-server miss its start) and points the CLI's shell tool at the wrapper below, which drops
-    the key and reads no login profile."""
+    planted hooks.toml, .env or plugin is gone before the CLI starts. The config turns off everything
+    that reaches beyond the brief (update checks, MCP servers, connectors, subagents, every skill, the
+    ask and skill tools, session titles; no save_dir: a session folder of its own made the app-server
+    miss its start) and points the CLI's shell tool at the wrapper below, which reads no login profile.
+    The CLI's own provider entry carries no key: it reads the bearer token through its credential
+    command from this launch's pipe (a FIFO under keys/, a fresh name every launch), which a launcher
+    outside the sandbox feeds once. A home that is a symbolic link, or sits in one, is refused before
+    anything is created or deleted — the rebuild must never empty a folder it does not own."""
+    home = _vibe_home_dir(d)
+    if home.is_symlink() or home.parent.is_symlink():
+        raise LoopError(f"the Vibe home {home} is a symbolic link or sits in one; "
+                        "point the run at a real folder keryx can rebuild")
     if d.parent.name == "runs" and d.parent.parent.name == ".keryx":
         ensure_ignored(d.parent.parent)  # .keryx/ ignores itself from its first file on
-    home = _vibe_home_dir(d)
     home.mkdir(parents=True, exist_ok=True)
     for entry in home.iterdir():  # everything but the sessions is keryx's to rewrite
         if entry.name == "logs":
@@ -1306,12 +1322,20 @@ def write_vibe_home(d: Path, provider: dict) -> Path:
             shutil.rmtree(entry)
         else:
             entry.unlink()
+    keys = home / VIBE_KEYS
+    keys.mkdir()
+    pipe = keys / secrets.token_hex(16)
+    os.mkfifo(pipe, 0o600)
     lines = ["enable_update_checks = false", "enable_mcp = false", "enable_connectors = false",
              "enable_subagents = false", 'disabled_skills = ["*"]',
              'disabled_tools = ["ask_user_question", "skill"]', "", "[session_logging]",
              "generate_titles = false", "", "[[models]]", f"name = {_toml(provider['model'])}",
-             'provider = "mistral"', "", "[tools.bash]", f"shell = {_toml(str(home / VIBE_SHELL))}"]
+             'provider = "mistral"', "", "[[providers]]", 'name = "mistral"',
+             'api_base = "https://api.mistral.ai/v1"', 'backend = "mistral"',
+             f"credential_command = [{_toml('/bin/cat')}, {_toml(str(pipe))}]", "", "[tools.bash]",
+             f"shell = {_toml(str(home / VIBE_SHELL))}"]
     (home / "config.toml").write_text("\n".join(lines) + "\n")
+    (home / "trusted_folders.toml").write_text("trusted = []\nuntrusted = []\n")
     shell = home / VIBE_SHELL
     shell.write_text(
         "#!/bin/sh\n"
@@ -1322,51 +1346,100 @@ def write_vibe_home(d: Path, provider: dict) -> Path:
     return home
 
 
-def vibe_env(base: dict, home: str, key: str) -> dict:
+def vibe_key_pipe(home: Path) -> Path:
+    """The one pipe in <home>/keys: this launch's own key pipe, named in the home's config. Anything
+    else there — no pipe, or more than one, or a planted file in its place — is refused."""
+    keys = Path(home) / VIBE_KEYS
+    try:
+        entries = list(keys.iterdir())
+    except OSError as exc:
+        raise LoopError(f"the Vibe home {home} has no {VIBE_KEYS} folder for its key pipe: "
+                        f"{exc.strerror or exc}") from exc
+    if len(entries) != 1 or not stat.S_ISFIFO(entries[0].stat().st_mode):
+        raise LoopError(f"the Vibe home {home} must hold exactly one key pipe in {keys}")
+    return entries[0]
+
+
+def vibe_env(base: dict, home: str) -> dict:
     """The same guard rails as a codex round (codex_env) without any Codex setting, and in addition
     every VIBE_* variable of the base dropped (the CLI reads them as settings that outrank its
-    config.toml) and BASH_ENV and ENV dropped (the wrapper runs bash). Then VIBE_HOME and the key —
-    as MISTRAL_API_KEY, in no other variable and in no file — are the CLI's own."""
+    config.toml) and BASH_ENV and ENV dropped (the wrapper runs bash). Then VIBE_HOME and a
+    placeholder key are the CLI's own: no variable holds a key — any process of the same user can read
+    another's environment — and the placeholder keeps the CLI out of the macOS Keychain."""
     env = {k: v for k, v in codex_env(base, home, None).items()
            if not k.startswith("VIBE_") and k not in ("CODEX_HOME", CODEX_KEY_ENV, "BASH_ENV", "ENV")}
     env["VIBE_HOME"] = home
-    env[VIBE_KEY_ENV] = key
+    env[VIBE_KEY_ENV] = VIBE_KEY_PLACEHOLDER
     return env
 
 
-def _sbpl_literal(path: Path) -> str:
+def _sbpl_filter(kind: str, path: Path) -> str:
     """One sandbox path rule: the resolved real path, its backslashes and quotes escaped."""
     text = str(Path(path).resolve()).replace("\\", "\\\\").replace('"', '\\"')
-    return f'(literal "{text}")'
+    return f'({kind} "{text}")'
 
 
 def vibe_seal_profile(key_file: Path, home: Path) -> str:
     """The one sandbox profile every Vibe round runs under: everything allowed, except reading the key
     file, and renaming the key file, the home's guard files (keryx-shell, config.toml, hooks.toml,
-    .env), the home, or any folder above the key file or the home — a rename is the one way past a
-    path rule. Every path is the resolved real path, so a symlink or a hard link names the same rule;
-    the key itself is never in the profile. /bin/ps (setuid) needs its own allow, or a sandboxed
-    process cannot run it."""
+    .env, trusted_folders.toml), the home, or any folder above the key file or the home — a rename is
+    the one way past a path rule. The home's keys folder is closed to reading and writing except this
+    launch's own pipe, and the last rule that matches decides, so the pipe's allow comes after the
+    folder's deny. No other process's task port either: vmmap, heap and the like fail from inside.
+    Every path is the resolved real path, so a symlink or a hard link names the same rule; the key
+    itself is never in the profile. /bin/ps (setuid) needs its own allow, or a sandboxed process
+    cannot run it."""
     key_real = Path(key_file).resolve()
     home_real = Path(home).resolve()
-    write_paths = [key_real, *(home_real / name for name in (VIBE_SHELL, "config.toml", "hooks.toml", ".env")),
-                   home_real]
+    pipe = vibe_key_pipe(home_real)
+    guard_names = (VIBE_SHELL, "config.toml", "hooks.toml", ".env", "trusted_folders.toml")
+    write_paths = [key_real, *(home_real / name for name in guard_names), home_real]
     for path in (key_real, home_real):
         write_paths += [parent for parent in path.parents if str(parent) != "/"]
-    seen, literals = set(), []
+    seen, write_filters = set(), []
     for path in write_paths:
         if str(path) not in seen:
             seen.add(str(path))
-            literals.append(_sbpl_literal(path))
+            write_filters.append(_sbpl_filter("literal", path))
+    write_filters.append(_sbpl_filter("subpath", home_real / VIBE_KEYS))
+    read_filters = [_sbpl_filter("literal", key_real), _sbpl_filter("subpath", home_real / VIBE_KEYS)]
     return ("(version 1)(allow default)"
-            f"(deny file-read* {_sbpl_literal(key_real)})"
-            f"(deny file-write* {' '.join(literals)})"
+            f"(deny file-read* {' '.join(read_filters)})"
+            f"(allow file-read* {_sbpl_filter('literal', pipe)})"
+            f"(deny file-write* {' '.join(write_filters)})"
+            "(deny mach-priv-task-port)"
             '(allow process-exec (literal "/bin/ps") (with no-sandbox))')
 
 
 def vibe_sealed(profile: str, cmd: list[str]) -> list[str]:
     """The round's command, run inside the macOS sandbox under the profile."""
     return [VIBE_SANDBOX, "-p", profile, *cmd]
+
+
+_VIBE_FEED_SOURCE = (
+    "import os, sys\n"
+    "key_file, pipe = sys.argv[1], sys.argv[2]\n"
+    "with open(pipe, 'w') as out:  # waits for the CLI's one read\n"
+    "    out.write(open(key_file).read().strip() + chr(10))\n"
+    "os.unlink(pipe)\n")
+
+
+def vibe_feed_command(key_file: Path, pipe: Path) -> list[str]:
+    """The feeder, one process outside the sandbox: it opens the pipe for writing (which waits for a
+    reader), writes the key file's content, stripped, and one newline, closes, removes the pipe and
+    exits. No argument holds the key, and nothing is left to hand it to a later reader."""
+    return [sys.executable, "-c", _VIBE_FEED_SOURCE, str(key_file), str(pipe)]
+
+
+def vibe_launch(key_file: Path, pipe: Path, sealed_cmd: list[str]) -> list[str]:
+    """The launch, a /bin/sh script outside the sandbox: it starts the feeder in the background (the
+    -c and the feed script are the launcher's own first arguments), runs the sealed command, then
+    kills the feeder if it still waits, removes the pipe and exits with the command's own exit code.
+    No argument holds the key."""
+    script = ('"$1" -c "$2" "$3" "$4" & feeder=$!; pipe=$4; shift 4; "$@"; code=$?; '
+              'kill "$feeder" 2>/dev/null; wait "$feeder" 2>/dev/null; rm -f "$pipe"; exit "$code"')
+    return ["/bin/sh", "-c", script, "sh", sys.executable, _VIBE_FEED_SOURCE,
+            str(key_file), str(pipe), *sealed_cmd]
 
 
 def vibe_seal_reason() -> str | None:
@@ -3400,6 +3473,17 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
         print(f"cost not recorded: {exc}")
 
 
+def _refuse_vibe_followup(d: Path, agent: dict, args) -> None:
+    """A Vibe follow-up is refused before it opens a round folder, with the same messages as `create`:
+    a Vibe provider has no plan mode, and the macOS sandbox must be usable here."""
+    if args.mode == "plan":
+        raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
+    reason = vibe_seal_reason()
+    if reason is not None:
+        raise LoopError("the Vibe runner seals its key file with the macOS sandbox, and it cannot be "
+                        f"used here: {reason}")
+
+
 def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
     if agent.get("runnerKind") == "vibe":
         environ = dict(os.environ)
@@ -3410,13 +3494,18 @@ def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
         if seal_reason is not None:
             raise LoopError("the Vibe runner seals its key file with the macOS sandbox, and it cannot be "
                             f"used here: {seal_reason}")
+        # agent.json is a file an earlier round could write: its extra pairs are checked at every launch.
+        extra_env = parse_env([f"{name}={value}" for name, value in (agent.get("env") or {}).items()])
         home = write_vibe_home(d, provider)  # rebuilt for every launch, planted files gone
-        key = codex_key(provider, environ)
+        codex_key(provider, environ)  # no key file or an empty one: fail before anything starts
+        pipe = vibe_key_pipe(home)
         profile = vibe_seal_profile(codex_key_file(provider, environ), home)
-        cmd = vibe_sealed(profile, vibe_command(agent["model"], str(r / "prompt.md"), str(r / "vibe"),
-                                                agent.get("sessionId"), provider.get("effort")))
-        env = vibe_env(environ, str(home), key)
-        env.update(agent.get("env") or {})
+        cmd = vibe_launch(codex_key_file(provider, environ), pipe,
+                          vibe_sealed(profile, vibe_command(agent["model"], str(r / "prompt.md"),
+                                                            str(r / "vibe"), agent.get("sessionId"),
+                                                            provider.get("effort"))))
+        env = vibe_env(environ, str(home))
+        env.update(extra_env)
         agent["configDir"] = str(home)
         return _spawn(r, agent, cmd, env, mode, "none (sandbox-sealed Vibe CLI)")
     if agent.get("runnerKind") in PROVIDER_RUNNERS:
@@ -3867,14 +3956,16 @@ def _preflight_vibe(name: str, provider: dict) -> int:
     print(f"ok    worktrees go to {worktree_path('example').parent}/{name}-<slug>, branches {name}/<slug>")
     with tempfile.TemporaryDirectory() as tmp:  # the probe's own folder, thrown away with it
         home = write_vibe_home(Path(tmp), provider)
+        pipe = vibe_key_pipe(home)
         prompt = Path(tmp) / "prompt.md"
         prompt.write_text("Reply with exactly: KERYX_OK\n")
         out_dir = Path(tmp) / "out"
-        cmd = vibe_sealed(vibe_seal_profile(key_file, home),
-                          vibe_probe_command(provider["model"], provider.get("effort"),
-                                             str(prompt), str(out_dir)))
+        profile = vibe_seal_profile(key_file, home)
+        cmd = vibe_launch(key_file, pipe,
+                          vibe_sealed(profile, vibe_probe_command(provider["model"], provider.get("effort"),
+                                                                  str(prompt), str(out_dir))))
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, env=vibe_env(environ, str(home), key),
+            res = subprocess.run(cmd, capture_output=True, text=True, env=vibe_env(environ, str(home)),
                                  cwd=tmp, timeout=300, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired:
             print("FAIL  probe run did not answer within 300s")
@@ -4696,6 +4787,8 @@ def cmd_followup(args) -> int:
             raise LoopError(f"run {prev.name} is still going; `wait` for it or `cancel` it first")
         if not agent.get("sessionId"):
             raise LoopError("no session id recorded yet; run `wait` on the previous run first")
+        if agent.get("runnerKind") == "vibe":
+            _refuse_vibe_followup(d, agent, args)
         r = new_round(d, args.prompt_file)
         pid = cli_launch(d, r, agent, read_prompt(args.prompt_file), args.mode)
         _reserve_round(d, str(agent.get("runner") or ""), read_prompt(args.prompt_file), environ)
@@ -4740,8 +4833,10 @@ def _wait_cli(d: Path, args) -> int:
     vibe = agent.get("runnerKind") == "vibe"
     # Codex ends a turn with turn.completed or turn.failed where the CLIs send one `result` event; a
     # Vibe round has no result event at all — the process exits — so only the exit, the silence
-    # clock and the timeout end it.
+    # clock and the timeout end it. A Vibe round prints a tool call only when it has ended, so a long
+    # command looks like silence: silence counts against the limit of one tool call, not --stall.
     result_types = ("turn.completed", "turn.failed") if codex else () if vibe else ("result",)
+    stall_after = max(args.stall, args.tool_timeout) if vibe else args.stall
     deadline = time.monotonic() + args.timeout
     offset = 0
     timed_out = is_stalled = lingered = False
@@ -4786,7 +4881,7 @@ def _wait_cli(d: Path, args) -> int:
         stuck = stuck_tool(in_flight, time.time(), args.tool_timeout) if result_at is None else None
         if not lingered and stuck:
             is_stalled, stop_reason = True, f"one tool call ran past {args.tool_timeout}s: {stuck}"
-        elif not lingered and stalled(seen, silent, args.stall):
+        elif not lingered and stalled(seen, silent, stall_after):
             is_stalled, stop_reason = True, f"silent {int(silent)}s with nothing in flight and no result"
         elif not lingered and time.monotonic() > deadline:
             timed_out, stop_reason = True, f"timed out after {args.timeout}s"
