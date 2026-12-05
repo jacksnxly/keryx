@@ -1417,17 +1417,29 @@ def vibe_sealed(profile: str, cmd: list[str]) -> list[str]:
 
 
 _VIBE_FEED_SOURCE = (
-    "import os, sys\n"
+    "import os, stat, sys\n"
     "key_file, pipe = sys.argv[1], sys.argv[2]\n"
-    "with open(pipe, 'w') as out:  # waits for the CLI's one read\n"
-    "    out.write(open(key_file).read().strip() + chr(10))\n"
+    "try:\n"
+    "    fd = os.open(pipe, os.O_WRONLY)  # no O_CREAT, no O_TRUNC: nothing is made or emptied\n"
+    "except OSError:\n"
+    "    sys.exit(1)\n"
+    "if not stat.S_ISFIFO(os.fstat(fd).st_mode):\n"
+    "    os.close(fd)\n"
+    "    sys.exit(1)  # whatever sits in the pipe's place gets nothing\n"
+    "try:\n"
+    "    with os.fdopen(fd, 'w') as out:  # waits for the CLI's one read\n"
+    "        out.write(open(key_file).read().strip() + chr(10))\n"
+    "except OSError:\n"
+    "    sys.exit(1)\n"
     "os.unlink(pipe)\n")
 
 
 def vibe_feed_command(key_file: Path, pipe: Path) -> list[str]:
-    """The feeder, one process outside the sandbox: it opens the pipe for writing (which waits for a
-    reader), writes the key file's content, stripped, and one newline, closes, removes the pipe and
-    exits. No argument holds the key, and nothing is left to hand it to a later reader."""
+    """The feeder, one process outside the sandbox: it opens the pipe for writing without creating
+    or truncating anything, checks that what it opened is a FIFO (a missing pipe is not made, a
+    regular file or a link to one in its place gets nothing), and only then writes the key file's
+    content, stripped, and one newline, closes, removes the pipe and exits. No argument or output
+    holds the key, and nothing is left to hand it to a later reader."""
     return [sys.executable, "-c", _VIBE_FEED_SOURCE, str(key_file), str(pipe)]
 
 
@@ -1473,7 +1485,9 @@ def _vibe_nested_sandbox_hit(event: dict) -> tuple[str, str] | None:
     state = event.get("state") or {}
     texts = [state.get("outputText")]
     if state.get("status") == "failed":
-        texts += [state.get("errorMessage"), state.get("error"), state.get("message")]
+        error = state.get("error")
+        texts += [error.get("message") if isinstance(error, dict) else error,
+                  state.get("errorMessage"), state.get("message")]
     command = str((detail.get("input") or {}).get("command") or detail.get("toolName") or "a tool call")
     for text in [str(t) for t in texts if isinstance(t, str) and t]:
         line = next((ln.strip() for ln in text.splitlines() if vibe_nested_sandbox(ln)), None)
@@ -3557,7 +3571,7 @@ def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
                             f"used here: {seal_reason}")
         # agent.json is a file an earlier round could write: its extra pairs are checked at every launch.
         extra_env = parse_env([f"{name}={value}" for name, value in (agent.get("env") or {}).items()])
-        home = write_vibe_home(d, provider)  # rebuilt for every launch, planted files gone
+        home = write_vibe_home(d, {**provider, "model": agent["model"]})  # rebuilt for every launch
         codex_key(provider, environ)  # no key file or an empty one: fail before anything starts
         pipe = vibe_key_pipe(home)
         profile = vibe_seal_profile(codex_key_file(provider, environ), home)
@@ -4004,7 +4018,7 @@ def _preflight_vibe(name: str, provider: dict) -> int:
         return 1
     environ = dict(os.environ)
     try:
-        key = codex_key(provider, environ)
+        codex_key(provider, environ)  # no key file or an empty one: fail before the probe runs
     except LoopError as exc:
         print(f"FAIL  {exc}")
         return 1
@@ -4765,7 +4779,7 @@ def cmd_create(args) -> int:
                  "createdAt": now(), "env": extra_env,
                  "configDir": str(write_glm_config(d) if glm else
                                   login_home if login_home else
-                                  write_vibe_home(d, provider) if vibe else
+                                  write_vibe_home(d, {**provider, "model": model}) if vibe else
                                   write_codex_home(d, provider) if provider else write_cli_config(d))}
         if provider:
             agent["runnerKind"] = provider["runner"]
