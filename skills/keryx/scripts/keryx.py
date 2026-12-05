@@ -1298,6 +1298,14 @@ def _vibe_home_dir(d: Path) -> Path:
     return d / "vibe-home"
 
 
+def _refuse_linked_vibe_home(home: Path) -> None:
+    """A home that is a symbolic link, or sits in one, is refused before anything is created or
+    deleted — the rebuild must never empty a folder it does not own."""
+    if home.is_symlink() or home.parent.is_symlink():
+        raise LoopError(f"the Vibe home {home} is a symbolic link or sits in one; "
+                        "point the run at a real folder keryx can rebuild")
+
+
 def write_vibe_home(d: Path, provider: dict) -> Path:
     """The round's VIBE_HOME, rebuilt for every launch: only logs/ (the CLI's sessions) survives, so a
     planted hooks.toml, .env or plugin is gone before the CLI starts. The config turns off everything
@@ -1307,11 +1315,9 @@ def write_vibe_home(d: Path, provider: dict) -> Path:
     The CLI's own provider entry carries no key: it reads the bearer token through its credential
     command from this launch's pipe (a FIFO under keys/, a fresh name every launch), which a launcher
     outside the sandbox feeds once. A home that is a symbolic link, or sits in one, is refused before
-    anything is created or deleted — the rebuild must never empty a folder it does not own."""
+    anything is created or deleted."""
     home = _vibe_home_dir(d)
-    if home.is_symlink() or home.parent.is_symlink():
-        raise LoopError(f"the Vibe home {home} is a symbolic link or sits in one; "
-                        "point the run at a real folder keryx can rebuild")
+    _refuse_linked_vibe_home(home)
     if d.parent.name == "runs" and d.parent.parent.name == ".keryx":
         ensure_ignored(d.parent.parent)  # .keryx/ ignores itself from its first file on
     home.mkdir(parents=True, exist_ok=True)
@@ -1379,15 +1385,18 @@ def _sbpl_filter(kind: str, path: Path) -> str:
     return f'({kind} "{text}")'
 
 
-def vibe_seal_profile(key_file: Path, home: Path) -> str:
+def vibe_seal_profile(key_file: Path, home: Path, closed: tuple = (), reopened: tuple = ()) -> str:
     """The one sandbox profile every Vibe round runs under: everything allowed, except reading the key
     file, and renaming the key file, the home's guard files (keryx-shell, config.toml, hooks.toml,
     .env, trusted_folders.toml), the home, or any folder above the key file or the home — a rename is
     the one way past a path rule. The home's keys folder is closed to reading and writing except this
     launch's own pipe, and the last rule that matches decides, so the pipe's allow comes after the
-    folder's deny. No other process's task port either: vmmap, heap and the like fail from inside.
-    Every path is the resolved real path, so a symlink or a hard link names the same rule; the key
-    itself is never in the profile. /bin/ps (setuid) needs its own allow, or a sandboxed process
+    folder's deny. Right after the default allow the `closed` folders are denied to writing and the
+    `reopened` ones allowed again — keryx's own records (agent.json and its like feed later launches)
+    stay put, while this launch's home and output folder stay writable; the rules below still guard
+    the files named in them. No other process's task port either: vmmap, heap and the like fail from
+    inside. Every path is the resolved real path, so a symlink or a hard link names the same rule; the
+    key itself is never in the profile. /bin/ps (setuid) needs its own allow, or a sandboxed process
     cannot run it."""
     key_real = Path(key_file).resolve()
     home_real = Path(home).resolve()
@@ -1403,12 +1412,17 @@ def vibe_seal_profile(key_file: Path, home: Path) -> str:
             write_filters.append(_sbpl_filter("literal", path))
     write_filters.append(_sbpl_filter("subpath", home_real / VIBE_KEYS))
     read_filters = [_sbpl_filter("literal", key_real), _sbpl_filter("subpath", home_real / VIBE_KEYS)]
-    return ("(version 1)(allow default)"
-            f"(deny file-read* {' '.join(read_filters)})"
-            f"(allow file-read* {_sbpl_filter('literal', pipe)})"
-            f"(deny file-write* {' '.join(write_filters)})"
-            "(deny mach-priv-task-port)"
-            '(allow process-exec (literal "/bin/ps") (with no-sandbox))')
+    records = "(version 1)(allow default)"
+    if closed:
+        records += f"(deny file-write* {' '.join(_sbpl_filter('subpath', Path(p).resolve()) for p in closed)})"
+    if reopened:
+        records += f"(allow file-write* {' '.join(_sbpl_filter('subpath', Path(p).resolve()) for p in reopened)})"
+    return (records
+            + f"(deny file-read* {' '.join(read_filters)})"
+            + f"(allow file-read* {_sbpl_filter('literal', pipe)})"
+            + f"(deny file-write* {' '.join(write_filters)})"
+            + "(deny mach-priv-task-port)"
+            + '(allow process-exec (literal "/bin/ps") (with no-sandbox))')
 
 
 def vibe_sealed(profile: str, cmd: list[str]) -> list[str]:
@@ -1435,20 +1449,22 @@ _VIBE_FEED_SOURCE = (
 
 
 def vibe_feed_command(key_file: Path, pipe: Path) -> list[str]:
-    """The feeder, one process outside the sandbox: it opens the pipe for writing without creating
-    or truncating anything, checks that what it opened is a FIFO (a missing pipe is not made, a
-    regular file or a link to one in its place gets nothing), and only then writes the key file's
-    content, stripped, and one newline, closes, removes the pipe and exits. No argument or output
-    holds the key, and nothing is left to hand it to a later reader."""
-    return [sys.executable, "-c", _VIBE_FEED_SOURCE, str(key_file), str(pipe)]
+    """The feeder, one process outside the sandbox: it starts isolated (`-I`: no PYTHON* variable, no
+    current folder on the module path) and opens the pipe for writing without creating or truncating
+    anything, checks that what it opened is a FIFO (a missing pipe is not made, a regular file or a
+    link to one in its place gets nothing), and only then writes the key file's content, stripped, and
+    one newline, closes, removes the pipe and exits. No argument or output holds the key, and nothing
+    is left to hand it to a later reader."""
+    return [sys.executable, "-I", "-c", _VIBE_FEED_SOURCE, str(key_file), str(pipe)]
 
 
 def vibe_launch(key_file: Path, pipe: Path, sealed_cmd: list[str]) -> list[str]:
-    """The launch, a /bin/sh script outside the sandbox: it starts the feeder in the background (the
-    -c and the feed script are the launcher's own first arguments), runs the sealed command, then
-    kills the feeder if it still waits, removes the pipe and exits with the command's own exit code.
-    No argument holds the key."""
-    script = ('"$1" -c "$2" "$3" "$4" & feeder=$!; pipe=$4; shift 4; "$@"; code=$?; '
+    """The launch, a /bin/sh script outside the sandbox: it starts the feeder in the background with an
+    empty environment and in isolated mode (the round's environment, which the launcher itself runs
+    with, is a file a sealed round could have shaped: a planted PYTHONPATH or DYLD_* must not reach
+    the process that reads the key), runs the sealed command, then kills the feeder if it still
+    waits, removes the pipe and exits with the command's own exit code. No argument holds the key."""
+    script = ('env -i "$1" -I -c "$2" "$3" "$4" & feeder=$!; pipe=$4; shift 4; "$@"; code=$?; '
               'kill "$feeder" 2>/dev/null; wait "$feeder" 2>/dev/null; rm -f "$pipe"; exit "$code"')
     return ["/bin/sh", "-c", script, "sh", sys.executable, _VIBE_FEED_SOURCE,
             str(key_file), str(pipe), *sealed_cmd]
@@ -1470,18 +1486,32 @@ def vibe_sandboxed_tool(text: str) -> str | None:
 
 
 def vibe_nested_sandbox(text) -> bool:
-    """True when a tool's output shows that macOS refused to start a second sandbox inside the
-    round's (SwiftPM's and Chromium's own words); false for anything else, None included."""
-    return bool(re.search(r"sandbox_apply: Operation not permitted"
-                          r"|sandbox initialization failed: Operation not permitted", str(text or "")))
+    """True only when a whole line of the text, stripped, is macOS's refusal to start a second sandbox
+    inside the round's — `sandbox_apply: Operation not permitted`, with or without `sandbox-exec: `
+    in front, or Chromium's `sandbox initialization failed: Operation not permitted`. A line that
+    merely quotes the sentence (a grep of keryx's own source, a log excerpt in a document) is not
+    this round failing; false for anything else, None included."""
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if line.startswith("sandbox-exec: "):
+            line = line[len("sandbox-exec: "):].strip()
+        if line in ("sandbox_apply: Operation not permitted",
+                    "sandbox initialization failed: Operation not permitted"):
+            return True
+    return False
 
 
 def _vibe_nested_sandbox_hit(event: dict) -> tuple[str, str] | None:
-    """The command and the matching line of a tool call whose own sandbox was refused inside the
-    round's: the call's output text, or a failed call's error message."""
+    """The command and the matching line of a shell call whose own sandbox was refused inside the
+    round's: the call's output text, or a failed call's error message. A tool that is no shell (a
+    file read that finds the sentence in a source file or a log) never stops a round; a tool name
+    that ends in bash counts when the call carries no kind."""
     if not isinstance(event, dict) or event.get("type") != "effect":
         return None
     detail = event.get("detail") or {}
+    kind = detail.get("kind")
+    if kind != "shell" and not (not kind and str(detail.get("toolName") or "").endswith("bash")):
+        return None
     state = event.get("state") or {}
     texts = [state.get("outputText")]
     if state.get("status") == "failed":
@@ -3543,14 +3573,20 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
 def _refuse_vibe_followup(d: Path, agent: dict, args, config: dict, environ: dict) -> None:
     """A Vibe follow-up is refused before it opens a round folder, with the same messages as `create`:
     a Vibe provider has no plan mode, the macOS sandbox must be usable here, and a brief that names a
-    tool with its own sandbox is refused unless --ignore-sandbox-tools says otherwise. The round's
-    choice is saved in agent.json before anything launches."""
+    tool with its own sandbox is refused unless --ignore-sandbox-tools says otherwise. agent.json is a
+    file an earlier round could write, so its extra pairs are checked here too, and so are a home that
+    is a link and the key file — a refusal after the round folder exists leaves the slug unusable.
+    cli_launch keeps its own checks as the last line. The round's choice is saved in agent.json."""
     if args.mode == "plan":
         raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
     reason = vibe_seal_reason()
     if reason is not None:
         raise LoopError("the Vibe runner seals its key file with the macOS sandbox, and it cannot be "
                         f"used here: {reason}")
+    provider = _codex_provider(agent, environ)
+    parse_env([f"{name}={value}" for name, value in (agent.get("env") or {}).items()])
+    _refuse_linked_vibe_home(_vibe_home_dir(d))
+    codex_key(provider, environ)  # no key file or an empty one: fail before a round folder exists
     runner = str(agent.get("runner") or "")
     tool = vibe_sandboxed_tool(read_prompt(args.prompt_file))
     if tool is not None and not args.ignore_sandbox_tools:
@@ -3574,10 +3610,18 @@ def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
         home = write_vibe_home(d, {**provider, "model": agent["model"]})  # rebuilt for every launch
         codex_key(provider, environ)  # no key file or an empty one: fail before anything starts
         pipe = vibe_key_pipe(home)
-        profile = vibe_seal_profile(codex_key_file(provider, environ), home)
+        out_dir = r / "vibe"
+        out_dir.mkdir(parents=True, exist_ok=True)  # the CLI writes export.json here
+        # keryx's own records and the owner's config feed later launches: a sealed round cannot
+        # change them. The home and the round's output folder are reopened, so the CLI can write
+        # its sessions and its export; keryx opens the event stream and stderr itself, outside.
+        records = d.parent.parent if (d.parent.name == "runs" and d.parent.parent.name == ".keryx") else d
+        profile = vibe_seal_profile(codex_key_file(provider, environ), home,
+                                    closed=[records, config_path(environ).parent],
+                                    reopened=[home, out_dir])
         cmd = vibe_launch(codex_key_file(provider, environ), pipe,
                           vibe_sealed(profile, vibe_command(agent["model"], str(r / "prompt.md"),
-                                                            str(r / "vibe"), agent.get("sessionId"),
+                                                            str(out_dir), agent.get("sessionId"),
                                                             provider.get("effort"))))
         env = vibe_env(environ, str(home))
         env.update(extra_env)
@@ -4733,6 +4777,7 @@ def cmd_create(args) -> int:
         if vibe:
             if args.mode == "plan":
                 raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
+            _refuse_linked_vibe_home(_vibe_home_dir(d))  # before a worktree or agent.json exists
             tool = vibe_sandboxed_tool(read_prompt(args.prompt_file))
             if tool is not None and not args.ignore_sandbox_tools:
                 raise LoopError(_vibe_sandboxed_tool_refusal(tool, config, runner, environ))
