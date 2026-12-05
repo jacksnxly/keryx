@@ -1306,6 +1306,20 @@ def _refuse_linked_vibe_home(home: Path) -> None:
                         "point the run at a real folder keryx can rebuild")
 
 
+def _refuse_vibe_config_folder(worktree: Path, environ: dict) -> None:
+    """A Vibe round closes the folder of the keryx config to writing. When that folder holds the
+    round's own worktree (a config file kept in the repository, a relative KERYX_CONFIG), every
+    write of the round would be refused by the sandbox, so such a round is refused before a
+    worktree, an agent.json or a round folder exists. Both paths are compared resolved; the folder
+    itself counts as holding a worktree that is that folder."""
+    folder = config_path(environ).parent.resolve()
+    real = Path(worktree).resolve()
+    if real == folder or folder in real.parents:
+        raise LoopError(f"the folder of the keryx config, {folder}, holds this round's worktree; "
+                        "a Vibe round closes that folder to writing, so keep the config in a "
+                        "folder of its own (the default is ~/.config/keryx)")
+
+
 def write_vibe_home(d: Path, provider: dict) -> Path:
     """The round's VIBE_HOME, rebuilt for every launch: only logs/ (the CLI's sessions) survives, so a
     planted hooks.toml, .env or plugin is gone before the CLI starts. The config turns off everything
@@ -1459,15 +1473,19 @@ def vibe_feed_command(key_file: Path, pipe: Path) -> list[str]:
 
 
 def vibe_launch(key_file: Path, pipe: Path, sealed_cmd: list[str]) -> list[str]:
-    """The launch, a /bin/sh script outside the sandbox: it starts the feeder in the background with an
-    empty environment and in isolated mode (the round's environment, which the launcher itself runs
-    with, is a file a sealed round could have shaped: a planted PYTHONPATH or DYLD_* must not reach
-    the process that reads the key), runs the sealed command, then kills the feeder if it still
-    waits, removes the pipe and exits with the command's own exit code. No argument holds the key."""
-    script = ('env -i "$1" -I -c "$2" "$3" "$4" & feeder=$!; pipe=$4; shift 4; "$@"; code=$?; '
-              'kill "$feeder" 2>/dev/null; wait "$feeder" 2>/dev/null; rm -f "$pipe"; exit "$code"')
-    return ["/bin/sh", "-c", script, "sh", sys.executable, _VIBE_FEED_SOURCE,
-            str(key_file), str(pipe), *sealed_cmd]
+    """The launch, a /bin/sh script outside the sandbox: it starts the feeder — exactly the words
+    `vibe_feed_command` gives, so there is one definition of it — under /usr/bin/env -i in the
+    background (the round's environment, which the launcher itself runs with, is a file a sealed
+    round could have shaped: a planted PYTHONPATH or DYLD_* must not reach the process that reads
+    the key), runs the sealed command, then kills the feeder if it still waits, removes the pipe
+    and exits with the command's own exit code. Every program the script names is an absolute path,
+    never a bare name the round's PATH could resolve (kill, wait and exit are the shell's own). No
+    argument holds the key."""
+    feed = vibe_feed_command(key_file, pipe)
+    first = " ".join(f'"${i}"' for i in range(1, len(feed) + 1))
+    script = (f'/usr/bin/env -i {first} & feeder=$!; pipe="${len(feed)}"; shift {len(feed)}; "$@"; code=$?; '
+              'kill "$feeder" 2>/dev/null; wait "$feeder" 2>/dev/null; /bin/rm -f "$pipe"; exit "$code"')
+    return ["/bin/sh", "-c", script, "sh", *feed, *sealed_cmd]
 
 
 def vibe_sandboxed_tool(text: str) -> str | None:
@@ -3575,7 +3593,8 @@ def _refuse_vibe_followup(d: Path, agent: dict, args, config: dict, environ: dic
     a Vibe provider has no plan mode, the macOS sandbox must be usable here, and a brief that names a
     tool with its own sandbox is refused unless --ignore-sandbox-tools says otherwise. agent.json is a
     file an earlier round could write, so its extra pairs are checked here too, and so are a home that
-    is a link and the key file — a refusal after the round folder exists leaves the slug unusable.
+    is a link, the folder of the keryx config around the round's worktree and the key file — a refusal
+    after the round folder exists leaves the slug unusable.
     cli_launch keeps its own checks as the last line. The round's choice is saved in agent.json."""
     if args.mode == "plan":
         raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
@@ -3586,6 +3605,7 @@ def _refuse_vibe_followup(d: Path, agent: dict, args, config: dict, environ: dic
     provider = _codex_provider(agent, environ)
     parse_env([f"{name}={value}" for name, value in (agent.get("env") or {}).items()])
     _refuse_linked_vibe_home(_vibe_home_dir(d))
+    _refuse_vibe_config_folder(agent["workspace"], environ)
     codex_key(provider, environ)  # no key file or an empty one: fail before a round folder exists
     runner = str(agent.get("runner") or "")
     tool = vibe_sandboxed_tool(read_prompt(args.prompt_file))
@@ -3607,6 +3627,7 @@ def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
                             f"used here: {seal_reason}")
         # agent.json is a file an earlier round could write: its extra pairs are checked at every launch.
         extra_env = parse_env([f"{name}={value}" for name, value in (agent.get("env") or {}).items()])
+        _refuse_vibe_config_folder(agent["workspace"], environ)
         home = write_vibe_home(d, {**provider, "model": agent["model"]})  # rebuilt for every launch
         codex_key(provider, environ)  # no key file or an empty one: fail before anything starts
         pipe = vibe_key_pipe(home)
@@ -4778,6 +4799,7 @@ def cmd_create(args) -> int:
             if args.mode == "plan":
                 raise LoopError("a Vibe provider has no plan mode: run the round in agent mode")
             _refuse_linked_vibe_home(_vibe_home_dir(d))  # before a worktree or agent.json exists
+            _refuse_vibe_config_folder(wt, environ)  # a config folder around the worktree, likewise
             tool = vibe_sandboxed_tool(read_prompt(args.prompt_file))
             if tool is not None and not args.ignore_sandbox_tools:
                 raise LoopError(_vibe_sandboxed_tool_refusal(tool, config, runner, environ))
