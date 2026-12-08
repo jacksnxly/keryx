@@ -86,6 +86,16 @@ class CreateAndFollowup(_Machine):
             self.refuse("codex-a", None)
         self.assertIn("codex-a", self.limited())
 
+    def test_a_reading_without_a_readable_window_keeps_the_refusal(self):
+        """Such a reading says nothing about the room: the record stays until a reading disproves it."""
+        blank = {"minutes": 300, "usedPercent": None, "resetsAt": None}
+        week = {"minutes": 10080, "usedPercent": 15, "resetsAt": None}
+        for name, windows in {"no window": [], "no percentage": [blank], "one of two": [blank, week]}.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(keryx.LoopError, r"codex-a is at its usage limit until " + self.until):
+                    self.refuse("codex-a", {**meter(12, 15), "windows": windows})
+                self.assertIn("codex-a", self.limited())
+
     def test_a_runner_that_is_not_a_login_is_refused_without_a_read(self):
         keryx.record_limit(self.env, "subagent", {"kind": "5 hour", "resetsAt": self.until}, self.now)
         with mock.patch.object(keryx, "read_codex_meter", return_value=meter(0, 0)) as read:
@@ -117,6 +127,11 @@ class ExecutorsListing(_Machine):
 
     def test_the_plain_listing_leaves_out_a_login_still_at_its_limit(self):
         names, err, read = self.executors(meter(100, 15))
+        self.assertEqual(names, ["codex-b", "subagent"])
+        self.assertIn(f"codex-a: usage limit until {self.until}", err)
+
+    def test_the_plain_listing_leaves_out_a_login_whose_reading_has_no_window(self):
+        names, err, read = self.executors({**meter(12, 15), "windows": []})
         self.assertEqual(names, ["codex-b", "subagent"])
         self.assertIn(f"codex-a: usage limit until {self.until}", err)
 
