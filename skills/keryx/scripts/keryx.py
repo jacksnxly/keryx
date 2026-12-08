@@ -1306,12 +1306,29 @@ def _refuse_linked_vibe_home(home: Path) -> None:
                         "point the run at a real folder keryx can rebuild")
 
 
+def _vibe_config_link(environ: dict) -> Path | None:
+    """A symbolic link that leads around the closed folder of the keryx config: the folder, one above
+    it, or a file in it (the config, the grants). A round could write through it, or put a file of its
+    own in its place. A link in a folder this user cannot write (macOS's /var) is no way around."""
+    folder = Path(os.path.abspath(config_path(environ))).parent
+    links = [p for p in (folder, *folder.parents) if p.is_symlink() and os.access(p.parent, os.W_OK)]
+    if folder.is_dir():
+        links += sorted(p for p in folder.iterdir() if p.is_symlink())
+    return links[0] if links else None
+
+
 def _refuse_vibe_config_folder(worktree: Path, environ: dict) -> None:
     """A Vibe round closes the folder of the keryx config to writing. When that folder holds the
     round's own worktree (a config file kept in the repository, a relative KERYX_CONFIG), every
     write of the round would be refused by the sandbox, so such a round is refused before a
     worktree, an agent.json or a round folder exists. Both paths are compared resolved; the folder
-    itself counts as holding a worktree that is that folder."""
+    itself counts as holding a worktree that is that folder. A config behind a symbolic link is
+    refused as well: closing the folder does not reach the file the link points to."""
+    link = _vibe_config_link(environ)
+    if link is not None:
+        raise LoopError(f"{link} is a symbolic link; a Vibe round closes the folder of the keryx config to "
+                        "writing, and a link leads out of it: keep the files themselves in that folder, or "
+                        "set KERYX_CONFIG to the real path")
     folder = config_path(environ).parent.resolve()
     real = Path(worktree).resolve()
     if real == folder or folder in real.parents:
@@ -1402,8 +1419,8 @@ def _sbpl_filter(kind: str, path: Path) -> str:
 def vibe_seal_profile(key_file: Path, home: Path, closed: tuple = (), reopened: tuple = ()) -> str:
     """The one sandbox profile every Vibe round runs under: everything allowed, except reading the key
     file, and renaming the key file, the home's guard files (keryx-shell, config.toml, hooks.toml,
-    .env, trusted_folders.toml), the home, or any folder above the key file or the home — a rename is
-    the one way past a path rule. The home's keys folder is closed to reading and writing except this
+    .env, trusted_folders.toml), the home, or any folder above the key file, the home or a `closed`
+    folder — a rename is the one way past a path rule. The home's keys folder is closed to reading and writing except this
     launch's own pipe, and the last rule that matches decides, so the pipe's allow comes after the
     folder's deny. Right after the default allow the `closed` folders are denied to writing and the
     `reopened` ones allowed again — keryx's own records (agent.json and its like feed later launches)
@@ -1417,7 +1434,7 @@ def vibe_seal_profile(key_file: Path, home: Path, closed: tuple = (), reopened: 
     pipe = vibe_key_pipe(home_real)
     guard_names = (VIBE_SHELL, "config.toml", "hooks.toml", ".env", "trusted_folders.toml")
     write_paths = [key_real, *(home_real / name for name in guard_names), home_real]
-    for path in (key_real, home_real):
+    for path in (key_real, home_real, *(Path(p).resolve() for p in closed)):
         write_paths += [parent for parent in path.parents if str(parent) != "/"]
     seen, write_filters = set(), []
     for path in write_paths:
