@@ -99,12 +99,15 @@ class SpendWhenNothingFits(unittest.TestCase):
 
     def _run(self, tmp, grant):
         repo = _two_commit_repo(tmp)[0]
-        env = machine(tmp, **self.CONFIG)
+        env = {**machine(tmp, **self.CONFIG), "HOME": tmp}  # every ~ in a login's home stays in the test's folder
         if grant:
             cli(repo, ["grant", "reset-credits", grant, "--source", "owner, a test"], env)
         soon = credit("c-soon", keryx._stamp(dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1)))
         spent = meter(100, [soon])
+        # The spend re-reads the meter under the credits lock: that fresh read is the test's reading too, never a
+        # real login's (on 2026-12-04 it read the owner's codex-a, whose week had room, and nothing was spent).
         with mock.patch.object(keryx, "codex_meters", return_value={"codex-a": spent}), \
+                mock.patch.object(keryx, "read_codex_meter", return_value=spent), \
                 mock.patch.object(keryx, "consume_reset_credit", return_value="consumed") as consume:
             code, out, err = cli(repo, ["executors", "--mode", "IMPLEMENT", "--size", "M"], env)
         return code, out, err, consume
@@ -129,8 +132,12 @@ class SpendByHand(unittest.TestCase):
     def test_budget_spend_credit_spends_the_soonest_available_one(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _two_commit_repo(tmp)[0]
-            env = machine(tmp, **SpendWhenNothingFits.CONFIG)
-            with mock.patch.object(keryx, "read_codex_meter", return_value=meter(50, [LATER, SOON])), \
+            env = {**machine(tmp, **SpendWhenNothingFits.CONFIG), "HOME": tmp}
+            # The command spends from the real clock: the credits expire after now, whatever day the test runs.
+            now = dt.datetime.now(dt.timezone.utc)
+            soon = credit("c-soon", keryx._stamp(now + dt.timedelta(days=2, hours=7)))
+            later = credit("c-later", keryx._stamp(now + dt.timedelta(days=3, hours=7)))
+            with mock.patch.object(keryx, "read_codex_meter", return_value=meter(50, [later, soon])), \
                     mock.patch.object(keryx, "consume_reset_credit", return_value="consumed") as consume:
                 code, out, _ = cli(repo, ["budget", "--spend-credit", "codex-a"], env)
             self.assertEqual(code, 0)

@@ -2822,10 +2822,38 @@ def _executor_after(ladder: list[str], current: str, environ: dict, at: dt.datet
     return "inline"
 
 
+def _meter_shows_room(meter: object) -> bool:
+    """A login's reading with nothing reached and no window used up."""
+    if not isinstance(meter, dict):
+        return False
+    reached = meter.get("reached")
+    return not (isinstance(reached, str) and reached) and limit_from_meter(meter) is None
+
+
+def drop_lifted_limit(config: dict, runner: str, environ: dict, at: dt.datetime) -> bool:
+    """True when `runner`'s usage-limit record lifted early and is now dropped: the owner reset the login by hand, or a
+    reset credit was spent, so a fresh reading of its meter shows room before the recorded time. A runner without a
+    record, one that is not a ChatGPT login, or a failed read keeps what is on record (False). The reading is always a
+    fresh one: the cached reading can be ten minutes old and taken before the reset."""
+    if runner not in limited_runners(environ, at):
+        return False
+    provider = config.get("providers", {}).get(runner)
+    if not provider or not is_login_provider(provider):
+        return False
+    meter = read_codex_meter(codex_login_home(provider, environ), environ)
+    if meter is None:
+        return False
+    _cache_meter(runner, provider, meter, environ)
+    if not _meter_shows_room(meter):
+        return False
+    clear_limit(environ, runner)
+    return True
+
+
 def _refuse_limited_runner(config: dict, runner: str, environ: dict) -> None:
     at = dt.datetime.now(dt.timezone.utc)
     until = limited_runners(environ, at).get(runner)
-    if until is None:
+    if until is None or drop_lifted_limit(config, runner, environ, at):
         return
     next_rung = _executor_after(ordered_ladder(config, at), runner, environ, at)
     raise LoopError(f"{runner} is at its usage limit until {until}; next rung: {next_rung}")
@@ -4503,6 +4531,12 @@ def cmd_executors(args) -> int:
     ladder = ordered_ladder(config, at)
     if config.get("order") == "resets":
         print(_resets_line(config, ladder, at), file=sys.stderr)
+    if not (config.get("budget") and getattr(args, "mode", None)):
+        # The chooser reads every meter itself; the plain listing and --after read only the logins with a record.
+        for name in ladder:
+            if drop_lifted_limit(config, name, environ, at):
+                print(f"{name}: its usage limit on record lifted early (its meter shows room); back on the ladder",
+                      file=sys.stderr)
     if args.after:
         _resolve_runner(args.after, environ)  # a typo'd rung is an error, not the ladder's first rung
         print(_executor_after(ladder, args.after, environ, at))
