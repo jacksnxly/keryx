@@ -2392,11 +2392,15 @@ def _executor_after(ladder: list[str], current: str, environ: dict, at: dt.datet
 
 
 def _meter_shows_room(meter: object) -> bool:
-    """A login's reading with nothing reached and no window used up."""
+    """A login's reading with nothing reached, at least one window, every window readable and none used up."""
     if not isinstance(meter, dict):
         return False
     reached = meter.get("reached")
-    return not (isinstance(reached, str) and reached) and limit_from_meter(meter) is None
+    if isinstance(reached, str) and reached:
+        return False
+    listed = meter.get("windows")
+    return (isinstance(listed, list) and bool(listed)
+            and len(_meter_windows(meter)) == len(listed) and limit_from_meter(meter) is None)
 
 
 def drop_lifted_limit(config: dict, runner: str, environ: dict, at: dt.datetime) -> bool:
