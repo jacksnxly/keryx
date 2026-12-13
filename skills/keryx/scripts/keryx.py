@@ -103,8 +103,10 @@ from __future__ import annotations
 import argparse
 import base64
 import calendar
+import contextlib
 import datetime as dt
 import fnmatch
+import io
 import json
 import math
 import mimetypes
@@ -5187,6 +5189,8 @@ def _wait_local(d: Path, args) -> int:
         if not (was_running and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0):
             if isinstance(limit, dict):
                 report_usage_limit(d, r, limit)
+            if code == 0 and run.get("status") == "FINISHED" and not args.no_check:
+                mechanical_check(d, args.slug)
             return code
         next_name = f"{len(rounds(d)) + 1:02d}"
         wait = args.rate_wait * 2 ** (args.rate_retries - retries)
@@ -5401,6 +5405,98 @@ def cmd_locked(args) -> int:
     append_log(d, "review", f"round {current_round(d).name}: locked-test check", "locked tests are the acceptance criteria",
                f"head {head[:12]}", f"{len(specs) - bad}/{len(specs)} intact")
     return 1 if bad else 0
+
+
+def _capture_stdout(fn, args) -> tuple[int, str]:
+    """Run a command function and keep what it prints. Its log rows still go to the run."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = fn(args)
+    return code, buf.getvalue()
+
+
+def _locked_check_line(d: Path, args) -> str:
+    """`N/M intact`, plus any CHANGED or MISSING path, or `none registered` when no spec exists."""
+    specs = [p for p in inherited(d, "locked").glob("*.json") if p.is_file()]
+    if not specs:
+        return "none registered"
+    _, text = _capture_stdout(cmd_locked, args)
+    intact = 0
+    bad: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("ok"):
+            intact += 1
+        elif line.startswith("CHANGED"):
+            path = line.split(None, 1)[1].split(": locked block", 1)[0].strip()
+            bad.append(f"CHANGED {path}")
+        elif line.startswith("MISSING"):
+            path = line.split(None, 1)[1].split(" does not exist", 1)[0].strip()
+            bad.append(f"MISSING {path}")
+    summary = f"{intact}/{intact + len(bad)} intact"
+    if bad:
+        return f"{summary}, " + ", ".join(bad)
+    return summary
+
+
+def _gates_check_line(text: str) -> str:
+    paths = [line.split(None, 1)[1].strip() for line in text.splitlines() if line.startswith("GATE")]
+    if not paths:
+        return "no gate file changed"
+    return ", ".join(f"GATE {path}" for path in paths)
+
+
+def _attribution_count(base: str, head: str, cwd: str | Path | None) -> int:
+    """Commits in base..head whose message matches the trailer `scrub` strips."""
+    raw = git("log", f"{base}..{head}", "--format=%B%x00", cwd=cwd)
+    return sum(1 for message in raw.split("\0") if ATTRIBUTION_TRAILER.search(message))
+
+
+def _trailer_line(count: int) -> str:
+    if count == 0:
+        return "none"
+    noun = "commit" if count == 1 else "commits"
+    return f"{count} {noun} with an attribution line — run keryx.py scrub"
+
+
+def _mechanical_check_text(d: Path, slug: str) -> str:
+    agent = load_agent(d)
+    base = agent.get("baseSha")
+    if not isinstance(base, str) or not base:
+        raise LoopError("this slug has no baseSha")
+    rnd = current_round(d)
+    status = json.loads((rnd / "run.json").read_text()).get("status", "")
+    ns = argparse.Namespace(slug=slug, ref=None)
+    _capture_stdout(cmd_fetch, ns)
+    head = (d / "head.txt").read_text().strip()
+    where = agent.get("workspace") if agent_is_local(agent) else None
+    locked = _locked_check_line(d, ns)
+    _, gates_out = _capture_stdout(cmd_gates, ns)
+    trailers = _trailer_line(_attribution_count(base, head, where))
+    short = git("diff", "--shortstat", f"{base}...{head}", cwd=where).strip()
+    worktree = agent.get("workspace") or ""
+    rows = [
+        ("diff", short or "none"),
+        ("locked", locked),
+        ("gates", _gates_check_line(gates_out)),
+        ("trailers", trailers),
+        ("next", f"re-run the tests in {worktree}, then judge"),
+    ]
+    width = max(len(label) for label, _ in rows)
+    heading = f"CHECK  {slug} {rnd.name} {status}  head {head[:12]}  base {base[:12]}"
+    body = "\n".join(f"  {label:<{width}}  {value}" for label, value in rows)
+    return f"{heading}\n{body}"
+
+
+def mechanical_check(d: Path, slug: str) -> None:
+    """Print one CHECK block for a finished round: fetch, locked, gates, and attribution.
+
+    The coordinator reads this instead of typing those commands. Any failure is printed and swallowed,
+    so the caller's exit code and the round's status stay as they were.
+    """
+    try:
+        print(_mechanical_check_text(d, slug))
+    except Exception as exc:
+        print(f"CHECK skipped: {type(exc).__name__}: {exc}")
 
 
 # The section a hotfix lane brief ends with: minutes, not the whole bar, because the lasting fix follows in its own
@@ -6031,6 +6127,8 @@ def cmd_mark(args) -> int:
             _record_round_cost(d, load_agent(d), r, run, [], environ)
         except Exception as exc:  # a side record: it must not change the mark
             print(f"cost not recorded: {exc}")
+    if args.status == "FINISHED" and not args.no_check:
+        mechanical_check(d, args.slug)
     return 0
 
 
@@ -6841,6 +6939,14 @@ def cmd_outcomes(args) -> int:
     return 0
 
 
+def cmd_spend(args) -> int:
+    """Run scripts/spend.py beside this file and return its exit code. Its flags are already parsed through."""
+    script = Path(__file__).resolve().parent / "spend.py"
+    extra = list(getattr(args, "spend_args", None) or [])
+    completed = subprocess.run([sys.executable, "-I", str(script), *extra])
+    return completed.returncode
+
+
 def _positive_seconds(text: str) -> int:
     """A whole number of seconds, at least 1."""
     try:
@@ -6971,6 +7077,8 @@ def main(argv=None) -> int:
                    help="cli: seconds to wait before retrying a provider rate limit")
     w.add_argument("--rate-retries", type=int, default=2,
                    help="cli: how many times to retry a provider rate limit")
+    w.add_argument("--no-check", action="store_true",
+                   help="do not print the mechanical CHECK block when the round finishes")
     for name in ("status", "fetch", "usage", "cancel", "archive", "scrub"):
         sub.add_parser(name).add_argument("--slug", required=True)
     gt = sub.add_parser("gates")
@@ -6982,6 +7090,8 @@ def main(argv=None) -> int:
     mk = sub.add_parser("mark")
     mk.add_argument("--slug", required=True)
     mk.add_argument("--status", choices=["FINISHED", "ERROR", "STALLED", "CANCELLED"], required=True)
+    mk.add_argument("--no-check", action="store_true",
+                    help="do not print the mechanical CHECK block")
     lg = sub.add_parser("log")
     lg.add_argument("--slug", required=True)
     for col in ("phase", "decision", "why", "evidence", "result"):
@@ -7015,7 +7125,14 @@ def main(argv=None) -> int:
     a = sub.add_parser("artifacts")
     a.add_argument("--slug", required=True)
     a.add_argument("--download", action="store_true")
-    args = p.parse_args(argv)
+    # spend's own flags (--root, --since, --until, --json) pass through. A subparser with REMAINDER
+    # still rejects a leading option, so parse_known_args keeps them and only spend receives them.
+    sub.add_parser("spend", help="attribute token spend from local session logs", add_help=False)
+    args, unknown = p.parse_known_args(argv)
+    if args.cmd == "spend":
+        return cmd_spend(argparse.Namespace(spend_args=unknown))
+    if unknown:
+        p.error("unrecognized arguments: " + " ".join(unknown))
     handler = globals()[f"cmd_{args.cmd.replace('-', '_')}"]
     try:
         return handler(args)

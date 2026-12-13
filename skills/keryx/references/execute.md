@@ -80,6 +80,7 @@ python3 "$SKILL_DIR/scripts/keryx.py" preflight --runner <provider>   # a declar
 python3 "$SKILL_DIR/scripts/keryx.py" create --slug S --prompt-file <state>/rounds-in/01.md --model <id> --ref <base sha>
 python3 "$SKILL_DIR/scripts/keryx.py" wait --slug S        # run in the background; you are notified (not for subagents)
 python3 "$SKILL_DIR/scripts/keryx.py" mark --slug S --status ERROR   # a subagent round that failed
+# wait and mark --status FINISHED print this CHECK block, so steps 1, 3 and 5 are read from it rather than typed; step 4 (re-run the tests yourself) is unchanged
 python3 "$SKILL_DIR/scripts/keryx.py" fetch --slug S       # its head into refs/keryx/S
 python3 "$SKILL_DIR/scripts/keryx.py" locked --slug S [--ref R]   # every locked block must be ok
 python3 "$SKILL_DIR/scripts/keryx.py" gates --slug S [--ref R]    # architecture gates the diff changed
