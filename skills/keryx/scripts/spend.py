@@ -174,10 +174,8 @@ def iter_records(lines):
     for line in lines:
         prefix = line[:60]
         if not RECORD_TYPE.search(prefix):
-            # In native logs, type can follow the full message object.
-            if not prefix.lstrip().startswith(b'{"parentUuid"'):
-                continue
-            if b'"type":"assistant"' not in line and b'"type":"user"' not in line:
+            # In native logs, type can follow the full message object, with or without spaces.
+            if not prefix.lstrip().startswith(b'{"parentUuid"') or RECORD_TYPE.search(line) is None:
                 continue
         try:
             record = json.loads(line)

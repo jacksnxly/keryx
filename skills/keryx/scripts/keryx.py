@@ -5460,9 +5460,9 @@ def _trailer_line(count: int) -> str:
 
 
 def _worktree_line(workspace: str | None) -> str:
-    """`clean`, or how many paths `git status --porcelain` still shows in the round's workspace."""
+    """`n/a` when the round has no local worktree, else `clean` or the uncommitted path count."""
     if not workspace:
-        return "clean"
+        return "n/a (no local worktree)"
     lines = [line for line in git("status", "--porcelain", cwd=workspace).splitlines() if line.strip()]
     if not lines:
         return "clean"
@@ -6855,9 +6855,15 @@ def _round_runner(run: dict, agent_runner: str | None) -> str:
 
 
 def _is_first_pass(seen: list[tuple[str, str]]) -> bool:
-    """No FIX round and no ERROR, STALLED or CANCELLED round. A QA round counts for neither."""
+    """No FIX round and no ERROR, STALLED or CANCELLED round.
+
+    A round is QA only when the first word of its mode is QA, the same rule as round_modes, and
+    then it counts as neither a FIX nor a failure. `FIX (QA findings ...)` is a FIX round.
+    """
     for mode, status in seen:
-        if "QA" in mode:
+        words = mode.split(None, 1)
+        first = words[0].upper() if words else ""
+        if first == "QA":
             continue
         if "FIX" in mode or status in _OUTCOME_FAILURES:
             return False
