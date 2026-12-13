@@ -50,7 +50,13 @@ Usage (run from inside the target repository):
   keryx.py executors [--after RUNNER]                (the ladder still available; the next executor after a runner)
   keryx.py remember [--repo] NOTE                   (keep a choice or trap for later runs; never a secret)
   keryx.py recall                                   (print the user's and this repository's keryx memory)
-  keryx.py mark --slug S --status STATUS            (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
+  keryx.py outcomes  [--repo PATH]... [--json]      (first-pass acceptance and failures per executor, from the rounds
+                    already written. A slice is a slug with a FINISHED round whose mode contains IMPLEMENT;
+                    it is first-pass when no round's mode contains FIX and none ended ERROR, STALLED or
+                    CANCELLED. A round whose mode is QA does not count against first-pass. Read-only.
+                    --repo reads PATH/.keryx/runs and needs no git checkout; repeated, the counts add up.)
+  keryx.py spend     [--root DIR]... [--since ISO] [--until ISO] [--json]
+  keryx.py mark --slug S --status STATUS [--no-check]   (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
   keryx.py models    [--runner cli|cloud|glm]
   keryx.py create    --slug S --prompt-file F [--runner cli|cloud|glm|subagent|<provider>] [--model ID] [--ref REF]
                     [--env NAME=value]... [--param id=value]... [--mode agent|plan] [--image P]...
@@ -59,13 +65,13 @@ Usage (run from inside the target repository):
                     re-create switches to the new executor on the same slug; --escalate also takes
                     over a finished one)
   keryx.py followup  --slug S --prompt-file F [--mode agent|plan]
-  keryx.py wait      --slug S [--timeout SECONDS]
+  keryx.py wait      --slug S [--timeout SECONDS] [--no-check]
   keryx.py status    --slug S
   keryx.py fetch     --slug S
   keryx.py gates     --slug S [--ref REF]  (did the run touch an architecture or CI gate file?)
   keryx.py locked    --slug S [--ref REF]  (check locked test blocks against the implementer's head;
                     --ref checks a commit `fetch` cannot read, e.g. a subagent's branch)
-  keryx.py mark      --slug S --status FINISHED|ERROR|STALLED|CANCELLED   (record a subagent round's outcome)
+  keryx.py mark      --slug S --status FINISHED|ERROR|STALLED|CANCELLED [--no-check]   (record a subagent round's outcome)
   keryx.py cancel    --slug S
   keryx.py scrub     --slug S                (cli: strip Cursor's attribution trailer from local commits)
   keryx.py artifacts --slug S [--download]   (cloud)
@@ -98,8 +104,10 @@ from __future__ import annotations
 import argparse
 import base64
 import calendar
+import contextlib
 import datetime as dt
 import fnmatch
+import io
 import json
 import math
 import mimetypes
@@ -4890,7 +4898,7 @@ def cmd_create(args) -> int:
                      "model": model, "createdAt": now()}
             save_json(d / "agent.json", agent)
             r = new_round(d, args.prompt_file)
-            save_json(r / "run.json", {"status": "DISPATCHED", "startedAt": now()})
+            save_json(r / "run.json", {"runner": "subagent", "status": "DISPATCHED", "startedAt": now()})
             append_log(d, "dispatch", f"run {r.name}: prepared a Claude subagent "
                                       f"(dispatch keryx:executor with worktree {wt})", "keryx create",
                        f"branch {branch}, base {start[:12]}", "DISPATCHED")
@@ -4977,7 +4985,7 @@ def cmd_followup(args) -> int:
         if prev_run.get("status") == "DISPATCHED":
             raise LoopError("mark the current round first")
         r = new_round(d, args.prompt_file)
-        save_json(r / "run.json", {"status": "DISPATCHED", "startedAt": now()})
+        save_json(r / "run.json", {"runner": "subagent", "status": "DISPATCHED", "startedAt": now()})
         append_log(d, "dispatch", f"run {r.name}: prepared a Claude subagent follow-up "
                                   f"(dispatch keryx:executor with worktree {agent['workspace']})",
                    "keryx followup", f"round {r.name}, branch {agent['branch']}", "DISPATCHED")
@@ -5182,6 +5190,8 @@ def _wait_local(d: Path, args) -> int:
         if not (was_running and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0):
             if isinstance(limit, dict):
                 report_usage_limit(d, r, limit)
+            if code == 0 and run.get("status") == "FINISHED" and not args.no_check:
+                mechanical_check(d, args.slug)
             return code
         next_name = f"{len(rounds(d)) + 1:02d}"
         wait = args.rate_wait * 2 ** (args.rate_retries - retries)
@@ -5396,6 +5406,109 @@ def cmd_locked(args) -> int:
     append_log(d, "review", f"round {current_round(d).name}: locked-test check", "locked tests are the acceptance criteria",
                f"head {head[:12]}", f"{len(specs) - bad}/{len(specs)} intact")
     return 1 if bad else 0
+
+
+def _capture_stdout(fn, args) -> tuple[int, str]:
+    """Run a command function and keep what it prints. Its log rows still go to the run."""
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        code = fn(args)
+    return code, buf.getvalue()
+
+
+def _locked_check_line(d: Path, args) -> str:
+    """`N/M intact`, plus any CHANGED or MISSING path, or `none registered` when no spec exists."""
+    specs = [p for p in inherited(d, "locked").glob("*.json") if p.is_file()]
+    if not specs:
+        return "none registered"
+    _, text = _capture_stdout(cmd_locked, args)
+    intact = 0
+    bad: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("ok"):
+            intact += 1
+        elif line.startswith("CHANGED"):
+            path = line.split(None, 1)[1].split(": locked block", 1)[0].strip()
+            bad.append(f"CHANGED {path}")
+        elif line.startswith("MISSING"):
+            path = line.split(None, 1)[1].split(" does not exist", 1)[0].strip()
+            bad.append(f"MISSING {path}")
+    summary = f"{intact}/{intact + len(bad)} intact"
+    if bad:
+        return f"{summary}, " + ", ".join(bad)
+    return summary
+
+
+def _gates_check_line(text: str) -> str:
+    paths = [line.split(None, 1)[1].strip() for line in text.splitlines() if line.startswith("GATE")]
+    if not paths:
+        return "no gate file changed"
+    return ", ".join(f"GATE {path}" for path in paths)
+
+
+def _attribution_count(base: str, head: str, cwd: str | Path | None) -> int:
+    """Commits in base..head whose message matches the trailer `scrub` strips."""
+    raw = git("log", f"{base}..{head}", "--format=%B%x00", cwd=cwd)
+    return sum(1 for message in raw.split("\0") if ATTRIBUTION_TRAILER.search(message))
+
+
+def _trailer_line(count: int) -> str:
+    if count == 0:
+        return "none"
+    noun = "commit" if count == 1 else "commits"
+    return f"{count} {noun} with an attribution line — run keryx.py scrub"
+
+
+def _worktree_line(workspace: str | None) -> str:
+    """`n/a` when the round has no local worktree, else `clean` or the uncommitted path count."""
+    if not workspace:
+        return "n/a (no local worktree)"
+    lines = [line for line in git("status", "--porcelain", cwd=workspace).splitlines() if line.strip()]
+    if not lines:
+        return "clean"
+    return f"{len(lines)} uncommitted path(s) — only commits count; commit or discard before judging"
+
+
+def _mechanical_check_text(d: Path, slug: str) -> str:
+    agent = load_agent(d)
+    base = agent.get("baseSha")
+    if not isinstance(base, str) or not base:
+        raise LoopError("this slug has no baseSha")
+    rnd = current_round(d)
+    status = json.loads((rnd / "run.json").read_text()).get("status", "")
+    ns = argparse.Namespace(slug=slug, ref=None)
+    _capture_stdout(cmd_fetch, ns)
+    head = (d / "head.txt").read_text().strip()
+    where = agent.get("workspace") if agent_is_local(agent) else None
+    locked = _locked_check_line(d, ns)
+    _, gates_out = _capture_stdout(cmd_gates, ns)
+    trailers = _trailer_line(_attribution_count(base, head, where))
+    short = git("diff", "--shortstat", f"{base}...{head}", cwd=where).strip()
+    worktree = agent.get("workspace") or ""
+    rows = [
+        ("diff", short or "none"),
+        ("locked", locked),
+        ("gates", _gates_check_line(gates_out)),
+        ("trailers", trailers),
+        ("worktree", _worktree_line(where)),
+        ("next", f"re-run the tests in {worktree}, then judge"),
+    ]
+    width = max(len(label) for label, _ in rows)
+    heading = f"CHECK  {slug} {rnd.name} {status}  head {head[:12]}  base {base[:12]}"
+    body = "\n".join(f"  {label:<{width}}  {value}" for label, value in rows)
+    return f"{heading}\n{body}"
+
+
+def mechanical_check(d: Path, slug: str) -> None:
+    """Print one CHECK block for a finished round: fetch, locked, gates, attribution, and uncommitted work.
+
+    The coordinator reads this instead of typing those commands. Any failure is printed and swallowed,
+    so the caller's exit code and the round's status stay as they were.
+    """
+    try:
+        print(_mechanical_check_text(d, slug))
+    except Exception as exc:
+        print(f"CHECK skipped: {type(exc).__name__}: {exc}")
 
 
 # The section a hotfix lane brief ends with: minutes, not the whole bar, because the lasting fix follows in its own
@@ -6026,6 +6139,8 @@ def cmd_mark(args) -> int:
             _record_round_cost(d, load_agent(d), r, run, [], environ)
         except Exception as exc:  # a side record: it must not change the mark
             print(f"cost not recorded: {exc}")
+    if args.status == "FINISHED" and not args.no_check:
+        mechanical_check(d, args.slug)
     return 0
 
 
@@ -6697,6 +6812,159 @@ def cmd_recall(args) -> int:
     return 0
 
 
+_OUTCOME_FAILURES = {"ERROR": "error", "STALLED": "stalled", "CANCELLED": "cancelled"}
+
+
+def _empty_outcome() -> dict:
+    return {"slices": 0, "first_pass": 0, "rounds": 0, "error": 0, "stalled": 0, "cancelled": 0}
+
+
+def _load_object(path: Path) -> dict:
+    """A JSON object at path, or {} when the file is missing, unreadable or not an object."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _named(value) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _prompt_mode(round_dir: Path) -> str:
+    """The text after the first Mode: line of prompt.md, else unknown.
+
+    The whole remainder of the line counts, so "TESTS-ONLY then IMPLEMENT" contains IMPLEMENT.
+    """
+    try:
+        lines = (round_dir / "prompt.md").read_text().splitlines()
+    except (OSError, ValueError):
+        return "unknown"
+    for line in lines:
+        stripped = line.strip()
+        if stripped.lower().startswith("mode:"):
+            mode = stripped.split(":", 1)[1].strip()
+            return mode or "unknown"
+    return "unknown"
+
+
+def _round_runner(run: dict, agent_runner: str | None) -> str:
+    """run.json's runner, else the slug's agent.json runner, else unknown."""
+    return _named(run.get("runner")) or agent_runner or "unknown"
+
+
+def _is_first_pass(seen: list[tuple[str, str]]) -> bool:
+    """No FIX round and no ERROR, STALLED or CANCELLED round.
+
+    A round is QA only when the first word of its mode is QA, the same rule as round_modes, and
+    then it counts as neither a FIX nor a failure. `FIX (QA findings ...)` is a FIX round.
+    """
+    for mode, status in seen:
+        words = mode.split(None, 1)
+        first = words[0].upper() if words else ""
+        if first == "QA":
+            continue
+        if "FIX" in mode or status in _OUTCOME_FAILURES:
+            return False
+    return True
+
+
+def _fold_slug(slug: Path, totals: dict[str, dict]) -> None:
+    """Count one slug's rounds. A slice needs a FINISHED round whose mode contains IMPLEMENT and is
+    attributed to the runner of the last such round."""
+    try:
+        if not (slug / "rounds").is_dir():
+            return
+        agent_runner = _named(_load_object(slug / "agent.json").get("runner"))
+        seen: list[tuple[str, str, str]] = []
+        for folder in rounds(slug):
+            run = _load_object(folder / "run.json")
+            mode = _prompt_mode(folder)
+            status = run.get("status")
+            status = status if isinstance(status, str) else ""
+            runner = _round_runner(run, agent_runner)
+            row = totals.get(runner)
+            if row is None:
+                row = _empty_outcome()
+                totals[runner] = row
+            row["rounds"] += 1
+            failure = _OUTCOME_FAILURES.get(status)
+            if failure:
+                row[failure] += 1
+            seen.append((mode, status, runner))
+    except OSError:
+        return
+    owner = None
+    for mode, status, runner in seen:
+        if status == "FINISHED" and "IMPLEMENT" in mode:
+            owner = runner
+    if owner is None:
+        return
+    totals[owner]["slices"] += 1
+    if _is_first_pass([(mode, status) for mode, status, _runner in seen]):
+        totals[owner]["first_pass"] += 1
+
+
+def _fold_runs(runs: Path, totals: dict[str, dict]) -> None:
+    try:
+        if not runs.is_dir():
+            return
+        children = list(runs.iterdir())
+    except OSError:
+        return
+    for slug in children:
+        try:
+            is_dir = slug.is_dir()
+        except OSError:
+            continue
+        if is_dir:
+            _fold_slug(slug, totals)
+
+
+def _outcome_line(name: str, row: dict) -> str:
+    slices, first, n = row["slices"], row["first_pass"], row["rounds"]
+    percent = (100 * first + slices // 2) // slices if slices else 0
+    per_slice = f"{(n / slices) if slices else 0:.1f}"
+    return (f"{name}  first-pass {first}/{slices} ({percent} %)  rounds {n}  "
+            f"per slice {per_slice}  error {row['error']}  stalled {row['stalled']}  "
+            f"cancelled {row['cancelled']}")
+
+
+def cmd_outcomes(args) -> int:
+    """First-pass acceptance and failures per executor, from the rounds already written.
+
+    A slice is a slug with a FINISHED round whose mode contains IMPLEMENT. It belongs to the
+    runner of its last such round. It is first-pass when no round's mode contains FIX and no
+    round ended ERROR, STALLED or CANCELLED; a round whose mode is QA is ignored for that check.
+    Read-only.
+    """
+    if args.repo:
+        sources = [(path, Path(path) / ".keryx" / "runs") for path in args.repo]
+    else:
+        runs_root = state_root()
+        sources = [(str(runs_root.parent.parent), runs_root)]
+    totals: dict[str, dict] = {}
+    for _label, runs in sources:
+        _fold_runs(runs, totals)
+    names = sorted(totals, key=lambda name: (-totals[name]["slices"], name))
+    if args.json:
+        print(json.dumps({"runners": {name: totals[name] for name in names},
+                          "repos": [label for label, _runs in sources]}, indent=2))
+        return 0
+    for name in names:
+        print(_outcome_line(name, totals[name]))
+    return 0
+
+
+def cmd_spend(args) -> int:
+    """Run scripts/spend.py beside this file and return its exit code. Its flags are already parsed through."""
+    script = Path(__file__).resolve().parent / "spend.py"
+    extra = list(getattr(args, "spend_args", None) or [])
+    completed = subprocess.run([sys.executable, "-I", str(script), *extra])
+    return completed.returncode
+
+
 def _positive_seconds(text: str) -> int:
     """A whole number of seconds, at least 1."""
     try:
@@ -6740,6 +7008,11 @@ def main(argv=None) -> int:
     budget.add_argument("--json", action="store_true", help="print executor budgets as JSON")
     budget.add_argument("--spend-credit", metavar="NAME",
                         help="spend this ChatGPT login's soonest-expiring reset credit (owner only)")
+    outcomes = sub.add_parser("outcomes",
+                              help="first-pass acceptance and failures per executor, from the rounds already written")
+    outcomes.add_argument("--repo", action="append", default=[], metavar="PATH",
+                          help="read PATH/.keryx/runs (no git checkout required there); repeat to add the counts")
+    outcomes.add_argument("--json", action="store_true", help="print the counts as JSON")
     rm = sub.add_parser("remember")
     rm.add_argument("--repo", action="store_true", help="save for this repository only")
     rm.add_argument("note")
@@ -6822,6 +7095,8 @@ def main(argv=None) -> int:
                    help="cli: seconds to wait before retrying a provider rate limit")
     w.add_argument("--rate-retries", type=int, default=2,
                    help="cli: how many times to retry a provider rate limit")
+    w.add_argument("--no-check", action="store_true",
+                   help="do not print the mechanical CHECK block when the round finishes")
     for name in ("status", "fetch", "usage", "cancel", "archive", "scrub"):
         sub.add_parser(name).add_argument("--slug", required=True)
     gt = sub.add_parser("gates")
@@ -6833,6 +7108,8 @@ def main(argv=None) -> int:
     mk = sub.add_parser("mark")
     mk.add_argument("--slug", required=True)
     mk.add_argument("--status", choices=["FINISHED", "ERROR", "STALLED", "CANCELLED"], required=True)
+    mk.add_argument("--no-check", action="store_true",
+                    help="do not print the mechanical CHECK block")
     lg = sub.add_parser("log")
     lg.add_argument("--slug", required=True)
     for col in ("phase", "decision", "why", "evidence", "result"):
@@ -6866,7 +7143,14 @@ def main(argv=None) -> int:
     a = sub.add_parser("artifacts")
     a.add_argument("--slug", required=True)
     a.add_argument("--download", action="store_true")
-    args = p.parse_args(argv)
+    # spend's own flags (--root, --since, --until, --json) pass through. A subparser with REMAINDER
+    # still rejects a leading option, so parse_known_args keeps them and only spend receives them.
+    sub.add_parser("spend", help="attribute token spend from local session logs", add_help=False)
+    args, unknown = p.parse_known_args(argv)
+    if args.cmd == "spend":
+        return cmd_spend(argparse.Namespace(spend_args=unknown))
+    if unknown:
+        p.error("unrecognized arguments: " + " ".join(unknown))
     handler = globals()[f"cmd_{args.cmd.replace('-', '_')}"]
     try:
         return handler(args)
