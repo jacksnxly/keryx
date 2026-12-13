@@ -50,6 +50,11 @@ Usage (run from inside the target repository):
   keryx.py executors [--after RUNNER]                (the ladder still available; the next executor after a runner)
   keryx.py remember [--repo] NOTE                   (keep a choice or trap for later runs; never a secret)
   keryx.py recall                                   (print the user's and this repository's keryx memory)
+  keryx.py outcomes  [--repo PATH]... [--json]      (first-pass acceptance and failures per executor, from the rounds
+                    already written. A slice is a slug with a FINISHED round whose mode contains IMPLEMENT;
+                    it is first-pass when no round's mode contains FIX and none ended ERROR, STALLED or
+                    CANCELLED. A round whose mode is QA does not count against first-pass. Read-only.
+                    --repo reads PATH/.keryx/runs and needs no git checkout; repeated, the counts add up.)
   keryx.py mark --slug S --status STATUS            (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
   keryx.py models    [--runner cli|cloud|glm]
   keryx.py create    --slug S --prompt-file F [--runner cli|cloud|glm|subagent|<provider>] [--model ID] [--ref REF]
@@ -4890,7 +4895,7 @@ def cmd_create(args) -> int:
                      "model": model, "createdAt": now()}
             save_json(d / "agent.json", agent)
             r = new_round(d, args.prompt_file)
-            save_json(r / "run.json", {"status": "DISPATCHED", "startedAt": now()})
+            save_json(r / "run.json", {"runner": "subagent", "status": "DISPATCHED", "startedAt": now()})
             append_log(d, "dispatch", f"run {r.name}: prepared a Claude subagent "
                                       f"(dispatch keryx:executor with worktree {wt})", "keryx create",
                        f"branch {branch}, base {start[:12]}", "DISPATCHED")
@@ -4977,7 +4982,7 @@ def cmd_followup(args) -> int:
         if prev_run.get("status") == "DISPATCHED":
             raise LoopError("mark the current round first")
         r = new_round(d, args.prompt_file)
-        save_json(r / "run.json", {"status": "DISPATCHED", "startedAt": now()})
+        save_json(r / "run.json", {"runner": "subagent", "status": "DISPATCHED", "startedAt": now()})
         append_log(d, "dispatch", f"run {r.name}: prepared a Claude subagent follow-up "
                                   f"(dispatch keryx:executor with worktree {agent['workspace']})",
                    "keryx followup", f"round {r.name}, branch {agent['branch']}", "DISPATCHED")
@@ -6697,6 +6702,145 @@ def cmd_recall(args) -> int:
     return 0
 
 
+_OUTCOME_FAILURES = {"ERROR": "error", "STALLED": "stalled", "CANCELLED": "cancelled"}
+
+
+def _empty_outcome() -> dict:
+    return {"slices": 0, "first_pass": 0, "rounds": 0, "error": 0, "stalled": 0, "cancelled": 0}
+
+
+def _load_object(path: Path) -> dict:
+    """A JSON object at path, or {} when the file is missing, unreadable or not an object."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _named(value) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _prompt_mode(round_dir: Path) -> str:
+    """The text after the first Mode: line of prompt.md, else unknown.
+
+    The whole remainder of the line counts, so "TESTS-ONLY then IMPLEMENT" contains IMPLEMENT.
+    """
+    try:
+        lines = (round_dir / "prompt.md").read_text().splitlines()
+    except (OSError, ValueError):
+        return "unknown"
+    for line in lines:
+        stripped = line.strip()
+        if stripped.lower().startswith("mode:"):
+            mode = stripped.split(":", 1)[1].strip()
+            return mode or "unknown"
+    return "unknown"
+
+
+def _round_runner(run: dict, agent_runner: str | None) -> str:
+    """run.json's runner, else the slug's agent.json runner, else unknown."""
+    return _named(run.get("runner")) or agent_runner or "unknown"
+
+
+def _is_first_pass(seen: list[tuple[str, str]]) -> bool:
+    """No FIX round and no ERROR, STALLED or CANCELLED round. A QA round counts for neither."""
+    for mode, status in seen:
+        if "QA" in mode:
+            continue
+        if "FIX" in mode or status in _OUTCOME_FAILURES:
+            return False
+    return True
+
+
+def _fold_slug(slug: Path, totals: dict[str, dict]) -> None:
+    """Count one slug's rounds. A slice needs a FINISHED round whose mode contains IMPLEMENT and is
+    attributed to the runner of the last such round."""
+    try:
+        if not (slug / "rounds").is_dir():
+            return
+        agent_runner = _named(_load_object(slug / "agent.json").get("runner"))
+        seen: list[tuple[str, str, str]] = []
+        for folder in rounds(slug):
+            run = _load_object(folder / "run.json")
+            mode = _prompt_mode(folder)
+            status = run.get("status")
+            status = status if isinstance(status, str) else ""
+            runner = _round_runner(run, agent_runner)
+            row = totals.get(runner)
+            if row is None:
+                row = _empty_outcome()
+                totals[runner] = row
+            row["rounds"] += 1
+            failure = _OUTCOME_FAILURES.get(status)
+            if failure:
+                row[failure] += 1
+            seen.append((mode, status, runner))
+    except OSError:
+        return
+    owner = None
+    for mode, status, runner in seen:
+        if status == "FINISHED" and "IMPLEMENT" in mode:
+            owner = runner
+    if owner is None:
+        return
+    totals[owner]["slices"] += 1
+    if _is_first_pass([(mode, status) for mode, status, _runner in seen]):
+        totals[owner]["first_pass"] += 1
+
+
+def _fold_runs(runs: Path, totals: dict[str, dict]) -> None:
+    try:
+        if not runs.is_dir():
+            return
+        children = list(runs.iterdir())
+    except OSError:
+        return
+    for slug in children:
+        try:
+            is_dir = slug.is_dir()
+        except OSError:
+            continue
+        if is_dir:
+            _fold_slug(slug, totals)
+
+
+def _outcome_line(name: str, row: dict) -> str:
+    slices, first, n = row["slices"], row["first_pass"], row["rounds"]
+    percent = (100 * first + slices // 2) // slices if slices else 0
+    per_slice = f"{(n / slices) if slices else 0:.1f}"
+    return (f"{name}  first-pass {first}/{slices} ({percent} %)  rounds {n}  "
+            f"per slice {per_slice}  error {row['error']}  stalled {row['stalled']}  "
+            f"cancelled {row['cancelled']}")
+
+
+def cmd_outcomes(args) -> int:
+    """First-pass acceptance and failures per executor, from the rounds already written.
+
+    A slice is a slug with a FINISHED round whose mode contains IMPLEMENT. It belongs to the
+    runner of its last such round. It is first-pass when no round's mode contains FIX and no
+    round ended ERROR, STALLED or CANCELLED; a round whose mode is QA is ignored for that check.
+    Read-only.
+    """
+    if args.repo:
+        sources = [(path, Path(path) / ".keryx" / "runs") for path in args.repo]
+    else:
+        runs_root = state_root()
+        sources = [(str(runs_root.parent.parent), runs_root)]
+    totals: dict[str, dict] = {}
+    for _label, runs in sources:
+        _fold_runs(runs, totals)
+    names = sorted(totals, key=lambda name: (-totals[name]["slices"], name))
+    if args.json:
+        print(json.dumps({"runners": {name: totals[name] for name in names},
+                          "repos": [label for label, _runs in sources]}, indent=2))
+        return 0
+    for name in names:
+        print(_outcome_line(name, totals[name]))
+    return 0
+
+
 def _positive_seconds(text: str) -> int:
     """A whole number of seconds, at least 1."""
     try:
@@ -6740,6 +6884,11 @@ def main(argv=None) -> int:
     budget.add_argument("--json", action="store_true", help="print executor budgets as JSON")
     budget.add_argument("--spend-credit", metavar="NAME",
                         help="spend this ChatGPT login's soonest-expiring reset credit (owner only)")
+    outcomes = sub.add_parser("outcomes",
+                              help="first-pass acceptance and failures per executor, from the rounds already written")
+    outcomes.add_argument("--repo", action="append", default=[], metavar="PATH",
+                          help="read PATH/.keryx/runs (no git checkout required there); repeat to add the counts")
+    outcomes.add_argument("--json", action="store_true", help="print the counts as JSON")
     rm = sub.add_parser("remember")
     rm.add_argument("--repo", action="store_true", help="save for this repository only")
     rm.add_argument("note")
