@@ -55,7 +55,8 @@ Usage (run from inside the target repository):
                     it is first-pass when no round's mode contains FIX and none ended ERROR, STALLED or
                     CANCELLED. A round whose mode is QA does not count against first-pass. Read-only.
                     --repo reads PATH/.keryx/runs and needs no git checkout; repeated, the counts add up.)
-  keryx.py mark --slug S --status STATUS            (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
+  keryx.py spend     [--root DIR]... [--since ISO] [--until ISO] [--json]
+  keryx.py mark --slug S --status STATUS [--no-check]   (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
   keryx.py models    [--runner cli|cloud|glm]
   keryx.py create    --slug S --prompt-file F [--runner cli|cloud|glm|subagent|<provider>] [--model ID] [--ref REF]
                     [--env NAME=value]... [--param id=value]... [--mode agent|plan] [--image P]...
@@ -64,13 +65,13 @@ Usage (run from inside the target repository):
                     re-create switches to the new executor on the same slug; --escalate also takes
                     over a finished one)
   keryx.py followup  --slug S --prompt-file F [--mode agent|plan]
-  keryx.py wait      --slug S [--timeout SECONDS]
+  keryx.py wait      --slug S [--timeout SECONDS] [--no-check]
   keryx.py status    --slug S
   keryx.py fetch     --slug S
   keryx.py gates     --slug S [--ref REF]  (did the run touch an architecture or CI gate file?)
   keryx.py locked    --slug S [--ref REF]  (check locked test blocks against the implementer's head;
                     --ref checks a commit `fetch` cannot read, e.g. a subagent's branch)
-  keryx.py mark      --slug S --status FINISHED|ERROR|STALLED|CANCELLED   (record a subagent round's outcome)
+  keryx.py mark      --slug S --status FINISHED|ERROR|STALLED|CANCELLED [--no-check]   (record a subagent round's outcome)
   keryx.py cancel    --slug S
   keryx.py scrub     --slug S                (cli: strip Cursor's attribution trailer from local commits)
   keryx.py artifacts --slug S [--download]   (cloud)
@@ -5458,6 +5459,16 @@ def _trailer_line(count: int) -> str:
     return f"{count} {noun} with an attribution line — run keryx.py scrub"
 
 
+def _worktree_line(workspace: str | None) -> str:
+    """`clean`, or how many paths `git status --porcelain` still shows in the round's workspace."""
+    if not workspace:
+        return "clean"
+    lines = [line for line in git("status", "--porcelain", cwd=workspace).splitlines() if line.strip()]
+    if not lines:
+        return "clean"
+    return f"{len(lines)} uncommitted path(s) — only commits count; commit or discard before judging"
+
+
 def _mechanical_check_text(d: Path, slug: str) -> str:
     agent = load_agent(d)
     base = agent.get("baseSha")
@@ -5479,6 +5490,7 @@ def _mechanical_check_text(d: Path, slug: str) -> str:
         ("locked", locked),
         ("gates", _gates_check_line(gates_out)),
         ("trailers", trailers),
+        ("worktree", _worktree_line(where)),
         ("next", f"re-run the tests in {worktree}, then judge"),
     ]
     width = max(len(label) for label, _ in rows)
@@ -5488,7 +5500,7 @@ def _mechanical_check_text(d: Path, slug: str) -> str:
 
 
 def mechanical_check(d: Path, slug: str) -> None:
-    """Print one CHECK block for a finished round: fetch, locked, gates, and attribution.
+    """Print one CHECK block for a finished round: fetch, locked, gates, attribution, and uncommitted work.
 
     The coordinator reads this instead of typing those commands. Any failure is printed and swallowed,
     so the caller's exit code and the round's status stay as they were.

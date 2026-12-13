@@ -45,6 +45,7 @@ class Episode:
     background_command: str = "unlinked"
     requests: int = 0
     weighted: float = 0.0
+    uuid: str | None = None
 
 
 @dataclass(slots=True)
@@ -169,7 +170,7 @@ def token_counts(usage):
     )
 
 
-def records(lines, since, until):
+def iter_records(lines):
     for line in lines:
         prefix = line[:60]
         if not RECORD_TYPE.search(prefix):
@@ -184,30 +185,40 @@ def records(lines, since, until):
             continue
         if not isinstance(record, dict) or record.get("type") not in ("user", "assistant"):
             continue
-        moment = timestamp(record.get("timestamp"))
-        if moment is not None and since <= moment < until:
-            yield record
+        yield record
+
+
+def in_window(record, since, until):
+    moment = timestamp(record.get("timestamp"))
+    return moment is not None and since <= moment < until
 
 
 def scan_file(lines, since, until, subagent_path, session, requests, anonymous, episodes):
     current_episode = None
     file_episodes = []
     commands = {}
-    for record in records(lines, since, until):
+    for record in iter_records(lines):
         message = record.get("message")
         if not isinstance(message, dict):
             continue
         content = message.get("content")
         subagent = subagent_path or record.get("isSidechain") is True
+        # Link a background exit to its Bash even when that Bash started before --since.
+        # The record itself is still not counted.
+        if record["type"] == "assistant" and not subagent:
+            bash_commands(content, commands)
+        if not in_window(record, since, until):
+            continue
         if record["type"] == "user":
             if not subagent:
                 episode = classify_episode(record, content)
                 if episode is not None:
+                    uuid = record.get("uuid")
+                    if isinstance(uuid, str) and uuid:
+                        episode.uuid = uuid
                     file_episodes.append(episode)
                     current_episode = episode
             continue
-        if not subagent:
-            bash_commands(content, commands)
         usage = message.get("usage")
         if not isinstance(usage, dict):
             continue
@@ -232,6 +243,37 @@ def scan_file(lines, since, until, subagent_path, session, requests, anonymous, 
     episodes.extend(file_episodes)
 
 
+def collapse_replayed_episodes(episodes):
+    """A user uuid that already started an episode is one episode, including a replay from another file.
+
+    Keep the copy that has requests attributed to it, else the first seen. Requests attributed
+    to the dropped copy stay on the kept one.
+    """
+    chosen = {}
+    index = {}
+    result = []
+    for episode in episodes:
+        uuid = episode.uuid
+        if not uuid:
+            result.append(episode)
+            continue
+        prior = chosen.get(uuid)
+        if prior is None:
+            chosen[uuid] = episode
+            index[uuid] = len(result)
+            result.append(episode)
+            continue
+        if episode.requests > prior.requests:
+            episode.requests += prior.requests
+            episode.weighted += prior.weighted
+            result[index[uuid]] = episode
+            chosen[uuid] = episode
+        else:
+            prior.requests += episode.requests
+            prior.weighted += episode.weighted
+    return result
+
+
 def scan(roots, since, until):
     requests, anonymous, episodes = {}, [], []
     for path in log_files(roots, since.timestamp()):
@@ -249,7 +291,9 @@ def scan(roots, since, until):
 
 def episode_tables(episodes):
     triggers = defaultdict(lambda: {"episodes": 0, "requests": 0, "weighted": 0.0, "small": 0})
-    background_commands = defaultdict(lambda: {"episodes": 0, "weighted": 0.0})
+    trigger_counts = defaultdict(list)
+    background_commands = defaultdict(lambda: {"episodes": 0, "requests": 0, "weighted": 0.0})
+    background_counts = defaultdict(list)
     senders = defaultdict(lambda: {"episodes": 0, "weighted": 0.0})
     for episode in episodes:
         trigger = triggers[episode.trigger]
@@ -257,14 +301,21 @@ def episode_tables(episodes):
         trigger["requests"] += episode.requests
         trigger["weighted"] += episode.weighted
         trigger["small"] += episode.requests <= 3
+        trigger_counts[episode.trigger].append(episode.requests)
         if episode.trigger == "background-exit":
             command = background_commands[episode.background_command]
             command["episodes"] += 1
+            command["requests"] += episode.requests
             command["weighted"] += episode.weighted
+            background_counts[episode.background_command].append(episode.requests)
         if episode.sender is not None:
             sender = senders[episode.sender]
             sender["episodes"] += 1
             sender["weighted"] += episode.weighted
+    for label, counts in trigger_counts.items():
+        triggers[label]["median_requests"] = median(counts)
+    for label, counts in background_counts.items():
+        background_commands[label]["median_requests"] = median(counts)
     return dict(triggers), dict(background_commands), dict(senders)
 
 
@@ -299,7 +350,7 @@ def summarize(requests, episodes, since, until):
             request.episode.weighted += weighted
 
     contexts.sort()
-    triggers, background_commands, senders = episode_tables(episodes)
+    triggers, background_commands, senders = episode_tables(collapse_replayed_episodes(episodes))
     return {
         "window": {"since": since.isoformat(), "until": until.isoformat()},
         "requests": count,
@@ -327,8 +378,14 @@ def print_report(report):
     for title, key in (("Triggers", "triggers"), ("Background commands", "background_commands"),
                        ("Top 10 senders", "senders")):
         print(f"\n{title}")
-        has_requests = key == "triggers"
-        heading = "Episodes   Requests        Weighted    Small" if has_requests else "Episodes        Weighted"
+        show_requests = key in ("triggers", "background_commands")
+        show_small = key == "triggers"
+        if show_small:
+            heading = "Episodes   Requests        Weighted    Small"
+        elif show_requests:
+            heading = "Episodes   Requests        Weighted"
+        else:
+            heading = "Episodes        Weighted"
         print(f"{'Label':<24} {heading}")
         rows = sorted(report[key].items(), key=lambda row: (-row[1]["weighted"], row[0]))
         if key == "senders":
@@ -337,10 +394,10 @@ def print_report(report):
             if key == "senders":
                 label = json.dumps(label)[1:-1]
             print(f"{label:<24} {row['episodes']:>8,}", end="")
-            if has_requests:
+            if show_requests:
                 print(f"   {row['requests']:>8,}", end="")
             print(f"   {row['weighted']:>13,.1f}", end="")
-            if has_requests:
+            if show_small:
                 print(f"   {row['small']:>6,}", end="")
             print()
 
