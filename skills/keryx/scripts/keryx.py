@@ -991,11 +991,10 @@ def write_glm_config(d: Path) -> Path:
 
 CODEX_RUST_LOG = "warn,tungstenite::protocol=trace,tungstenite::protocol::frame=off"
 _LOG_TIMESTAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)"
-_LOG_RECORD = re.compile(rf"^(?:{_LOG_TIMESTAMP}\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\b"
-                         r"|(?:warning|warn|error|info|debug|trace|note):)", re.IGNORECASE)
 _FRAME_TRACE = re.compile(rf"^(?:{_LOG_TIMESTAMP}\s+)?TRACE\s+"
                           r"(?:(?:[\w.-]+\{.*?\}:)+\s+)?"
                           r"(?P<target>(?:tokio_)?tungstenite(?:::\w+)*):\s*(?P<message>.*)")
+_FRAME_CONTINUATION = re.compile(r"(?:<FRAME>|(?:final|reserved|opcode|length|payload length|payload):.*)?")
 _RECEIVED_FRAME = re.compile(r"^Received message\b\s*(.*)")
 _TERMINAL_RESPONSES = ("response.completed", "response.failed", "response.incomplete")
 
@@ -1007,7 +1006,7 @@ def _served_lines(lines_in, served_path: Path):
         plain = re.sub(r"\x1b\[[0-9;]*m", "", line) if "\x1b" in line else line
         trace = _FRAME_TRACE.match(plain)
         if not trace:
-            if in_trace and not _LOG_RECORD.match(plain):
+            if in_trace and _FRAME_CONTINUATION.fullmatch(plain.strip()):
                 continue
             in_trace = False
             yield line
@@ -2215,13 +2214,11 @@ def _trial_run_dir(d: Path) -> Path:
     prospective = None if d.is_dir() else d
     prefix = d.name.rpartition("-")[0]
     while prefix:
-        assigned = (runs / prefix / "trial.json").is_file()
         for root in roots:
             parent = root / prefix
             if not parent.is_dir():
                 continue
-            slices, _ = _later_prefix_folders(parent, prospective=prospective, roots=roots,
-                                             include_unstarted=assigned)
+            slices, _ = _later_prefix_folders(parent, prospective=prospective, roots=roots, include_unstarted=True)
             if d in slices:
                 return runs / prefix
         prefix = prefix.rpartition("-")[0]
@@ -2642,8 +2639,8 @@ def _write_limits(path: Path, data: dict) -> None:
         raise
 
 
-def _write_json_atomic(path: Path, data: dict, prefix: str, *, replace: bool = True) -> None:
-    """Publish a complete JSON file, optionally failing if another writer already published it."""
+def _write_json_atomic(path: Path, data: dict, prefix: str) -> None:
+    """Publish a JSON file by replacing it, so a reader never sees a torn write."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
     tmp = Path(tmp_name)
@@ -2651,11 +2648,7 @@ def _write_json_atomic(path: Path, data: dict, prefix: str, *, replace: bool = T
         with os.fdopen(fd, "w") as handle:
             json.dump(data, handle, indent=2, sort_keys=True)
             handle.write("\n")
-        if replace:
-            os.replace(tmp, path)
-        else:
-            os.link(tmp, path)
-            tmp.unlink()
+        os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -3841,14 +3834,14 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
             pass
         at = dt.datetime.now(dt.timezone.utc)
         overlap = overlap or overlapped(environ, str(agent.get("runner") or ""), slug, at)
-        run_dir = _trial_run_dir(d)
+        selection = _load_object(d / "trial.json")
+        run_slug = _named(selection.get("run")) or _trial_run_dir(d).name
         entry = {"runner": agent.get("runner", "cli"), "mode": brief_mode(prompt), "size": size,
-                 "status": run["status"], "at": now(), "overlap": overlap, "slug": run_dir.name, **cost}
+                 "status": run["status"], "at": now(), "overlap": overlap, "slug": run_slug, **cost}
         trial = _active_trial(config, at)
-        if trial:
-            assignment = _load_object(run_dir / "trial.json")
-            if assignment.get("name") == trial["name"] and _named(assignment.get("arm")):
-                entry["trial"] = {"name": assignment["name"], "arm": assignment["arm"]}
+        if trial and selection.get("name") == trial["name"] and "excluded" not in selection:
+            if arm := _named(selection.get("arm")):
+                entry["trial"] = {"name": selection["name"], "arm": arm}
         if agent.get("runnerKind") == "codex":
             models, tiers, _ = _served_summary(r)
             entry.update(servedModels=models, serviceTiers=tiers)
@@ -4775,6 +4768,52 @@ def _resets_line(config: dict, ladder: list[str], at: dt.datetime) -> str:
     return "order: resets, soonest first: " + ", ".join(parts)
 
 
+def _saved_trial_arm(record: dict, trial: dict) -> str | None:
+    arm = _named(record.get("arm"))
+    if record.get("name") == trial["name"] and "excluded" not in record and arm in trial["arms"]:
+        return arm
+    return None
+
+
+def _excluded_run_arm(record: dict, trial: dict) -> str | None:
+    # Selecting the root while limited replaces its shared assignment with this exclusion.
+    if record.get("name") == trial["name"]:
+        reason = record.get("excluded")
+        return next((arm for arm in trial["arms"] if reason == f"arm {arm} unavailable"), None)
+    return None
+
+
+def _record_trial_selection(d: Path, run_dir: Path, trial: dict, available: list[str]) -> str:
+    """Record eligibility for this slug and share the first assigned arm with future slices."""
+    path = run_dir.with_name(d.name) / "trial.json"
+    run_path = run_dir / "trial.json"
+    state = run_dir.parent.parent
+    ensure_ignored(state)
+    with _locked_file(state / "trial-locks" / run_dir.name):
+        own = _load_object(path)
+        shared = _load_object(run_path) if path != run_path else own
+        own_arm = _saved_trial_arm(own, trial)
+        shared_arm = _saved_trial_arm(shared, trial)
+        arm = (own_arm or shared_arm or _excluded_run_arm(shared, trial)
+               or _trial_arm_for_run(trial, run_dir.name))
+        record = {"name": trial["name"], "run": run_dir.name}
+        if arm in available:
+            source = own if own_arm else shared if shared_arm else trial
+            assigned_at = own.get("assignedAt") if own_arm else None
+            record.update(arm=arm, seed=source.get("seed", trial["seed"]), assignedAt=assigned_at or now())
+            if path != run_path and not shared_arm:
+                _write_json_atomic(run_path, record, ".trial-")
+        else:
+            record.update(excluded=f"arm {arm} unavailable", at=now())
+        if record != own:
+            _write_json_atomic(path, record, ".trial-")
+        # Older rounds still read their own folder even though selection is also published in the current layout.
+        legacy_path = d / "trial.json"
+        if legacy_path != path and _load_object(legacy_path) != record:
+            _write_json_atomic(legacy_path, record, ".trial-")
+    return arm
+
+
 def _trial_executor_order(names: list[str], config: dict, args, at: dt.datetime) -> list[str]:
     trial = _active_trial(config, at)
     if not trial or getattr(args, "size", "M") not in trial["sizes"]:
@@ -4793,27 +4832,18 @@ def _trial_executor_order(names: list[str], config: dict, args, at: dt.datetime)
             d = None  # The executor listing also works outside a repository.
         else:
             raise
-    run_dir = _trial_run_dir(d) if d is not None else None
-    run_slug = run_dir.name if run_dir is not None else slug
-    path = run_dir / "trial.json" if run_dir is not None else None
-    assignment = _load_object(path) if path is not None else {}
-    if not assignment:
-        arm = _trial_arm_for_run(trial, run_slug)
-        assignment = {"name": name, "arm": arm, "seed": trial["seed"], "run": run_slug, "assignedAt": now()}
-        if path is not None and arm in names:
-            ensure_ignored(run_dir.parent.parent)
-            try:
-                _write_json_atomic(path, assignment, ".trial-", replace=False)
-            except FileExistsError:
-                assignment = _load_object(path)  # A concurrent selection published the final arm.
-    name, arm = _named(assignment.get("name")), _named(assignment.get("arm"))
-    if not name or not arm:
-        raise LoopError(f"{path}: trial assignment needs a name and an arm")
+    if d is None:
+        run_slug = slug
+        arm = _trial_arm_for_run(trial, slug)
+    else:
+        run_dir = _trial_run_dir(d)
+        run_slug = run_dir.name
+        arm = _record_trial_selection(d, run_dir, trial, names)
     if arm not in names:
         print(f"trial {name}: arm {arm} unavailable — {slug} not in the trial", file=sys.stderr)
         return names
     print(f"trial {name}: arm {arm} for {run_slug}", file=sys.stderr)
-    if path is None:
+    if d is None:
         print("(not recorded: no repository)", file=sys.stderr)
     return [arm, *(runner for runner in names if runner != arm)]
 
