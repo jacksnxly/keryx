@@ -107,6 +107,7 @@ import calendar
 import contextlib
 import datetime as dt
 import fnmatch
+import hashlib
 import io
 import json
 import math
@@ -346,8 +347,10 @@ def slug_dir(slug: str, *, must_exist: bool = True) -> Path:
     except LoopError:  # no repository here (state_root may be pointed elsewhere): no legacy run either
         pass
     else:
-        if legacy.is_dir() and not d.is_dir():
-            d = legacy
+        if legacy.is_dir():
+            # A trial record lives in the current layout even when the round still lives in the old one.
+            if not d.is_dir() or all(p.name == "trial.json" or p.match(".trial-*.tmp") for p in d.iterdir()):
+                d = legacy
     if must_exist and not (d / "agent.json").exists():
         raise LoopError(f"no loop state for {slug!r} at {d} (run `create` first)")
     return d
@@ -594,18 +597,19 @@ def unnamed_later_runs(d: Path) -> list[Path]:
     return [f for f in _later_prefix_folders(d)[1] if rounds(f)]
 
 
-def _later_prefix_folders(d: Path) -> tuple[list[Path], list[Path]]:
+def _later_prefix_folders(d: Path, *, prospective: Path | None = None, roots: list[Path] | None = None,
+                          include_unstarted: bool = False) -> tuple[list[Path], list[Path]]:
     """(named, unnamed): the <slug>-<name> folders, in either layout, whose log starts no earlier than the run's,
-    split by whether the run names them."""
+    split by whether the run names them. A prospective slice has no start time yet."""
     rows = read_log_rows(d)
-    if not rows:
+    if not rows and prospective is None and not include_unstarted:
         return [], []
 
-    def started(folder: Path) -> str:
+    def started_later(folder: Path) -> bool:
         first = read_log_rows(folder)
-        return first[0][1][0] if first else ""
+        return first[0][1][0] >= own if first else include_unstarted or not own
 
-    own = rows[0][1][0]
+    own = rows[0][1][0] if rows else ""
     # a hotfix's follow-ups are separate runs, never its slices; an ordinary run has no follow-ups to set aside
     follow_ups = ({slug for slug, _ in standing_followups(rows, standing_rulings(rows))} if is_hotfix_run(rows)
                   else set())  # a row dropped by a ruling sets nothing aside
@@ -616,14 +620,18 @@ def _later_prefix_folders(d: Path) -> tuple[list[Path], list[Path]]:
     named = (d / "PLAN.md").read_text() if (d / "PLAN.md").exists() else ""
     named += "\n" + "\n".join("\t".join(c) for _, c in rows)
     later = []
-    roots = [state_root()]
-    try:
-        roots.append(legacy_root())
-    except LoopError:  # no repository here: only the state root can hold a slice
-        pass
+    if roots is None:
+        roots = [state_root()]
+        try:
+            roots.append(legacy_root())
+        except LoopError:  # no repository here: only the state root can hold a slice
+            pass
     for root in roots:
         later += [s for s in sorted(root.glob(f"{d.name}-*"))
-                  if s.is_dir() and len(s.name) > len(d.name) + 1 and started(s) >= own and not a_follow_up(s.name)]
+                  if s.is_dir() and len(s.name) > len(d.name) + 1 and started_later(s) and not a_follow_up(s.name)]
+    if (prospective is not None and prospective not in later and prospective.name.startswith(f"{d.name}-")
+            and len(prospective.name) > len(d.name) + 1 and not a_follow_up(prospective.name)):
+        later.append(prospective)
     is_named = [bool(re.search(rf"(?<![\w-]){re.escape(s.name)}(?![\w-])", named)) for s in later]
     return (sorted((s for s, n in zip(later, is_named) if n), key=lambda s: s.name),
             sorted((s for s, n in zip(later, is_named) if not n), key=lambda s: s.name))
@@ -979,6 +987,139 @@ def write_glm_config(d: Path) -> Path:
 
 
 # ---------------------------------------------------------------- provider runner (codex exec)
+
+
+CODEX_RUST_LOG = "warn,tungstenite::protocol=trace,tungstenite::protocol::frame=off"
+_LOG_TIMESTAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)"
+_LOG_RECORD = re.compile(rf"^{_LOG_TIMESTAMP}\s+(?:TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|CRITICAL|FATAL)\b")
+_FRAME_TRACE = re.compile(rf"^(?:{_LOG_TIMESTAMP}\s+)?TRACE\s+"
+                          r"(?:[\w.-]+(?:\{[^}\r\n]*\})?:[ \t]*)*"
+                          r"(?P<target>(?:tokio_)?tungstenite(?:::\w+)*):\s*(?P<message>.*)")
+_FRAME_CONTINUATION = re.compile(r"(?:<FRAME>|(?:final|reserved|opcode|length|payload length|payload):.*)?")
+_RECEIVED_FRAME = re.compile(r"^Received message\b\s*(.*)")
+_TERMINAL_RESPONSES = ("response.completed", "response.failed", "response.incomplete")
+
+
+def _served_lines(lines_in, served_path: Path):
+    """Drain stderr one line at a time and keep only response metadata from terminal frames."""
+    frame_dump = False
+    unparsed_message = False
+    for line in lines_in:
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", line) if "\x1b" in line else line
+        if unparsed_message:
+            if not _LOG_RECORD.match(plain):
+                continue
+            unparsed_message = False
+        trace = _FRAME_TRACE.match(plain)
+        if not trace:
+            if frame_dump and _FRAME_CONTINUATION.fullmatch(plain.strip()):
+                continue
+            frame_dump = False
+            yield line
+            continue
+        target = trace["target"]
+        frame_dump = target == "tungstenite::protocol::frame" or target.startswith("tungstenite::protocol::frame::")
+        frame = _RECEIVED_FRAME.match(trace["message"]) if target == "tungstenite::protocol" else None
+        if not frame:
+            continue
+        try:
+            payload = json.loads(frame[1])
+        except (ValueError, RecursionError):
+            unparsed_message = True
+            continue
+        if not isinstance(payload, dict) or payload.get("type") not in _TERMINAL_RESPONSES:
+            continue
+        response = payload.get("response")
+        if not isinstance(response, dict):
+            continue
+        entry = {"event": payload["type"], "model": _named(response.get("model")),
+                 "serviceTier": _named(response.get("service_tier")), "status": _named(response.get("status")),
+                 "usage": response.get("usage") if isinstance(response.get("usage"), dict) else None}
+        try:
+            with served_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
+        except (OSError, RecursionError):
+            # A side record must not stop stderr from draining or change the CLI's exit.
+            continue
+
+
+def served_filter(lines_in, served_path: Path) -> list[str]:
+    return list(_served_lines(lines_in, served_path))
+
+
+def _codex_pipe_lines(proc):
+    import fcntl
+    import termios
+
+    fd = proc.stderr.fileno()
+    pending = b""
+    remaining = None
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while remaining != 0:
+            if remaining is None:
+                if proc.poll() is not None:
+                    # Descendants can inherit stderr. Drain the bytes the CLI could have written
+                    # before it exited, without waiting for its descendants to close the pipe.
+                    remaining = int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+                    if not remaining:
+                        break
+                elif not selector.select(0.1):
+                    continue
+            count = 65536 if remaining is None else min(65536, remaining)
+            chunk = os.read(fd, count)
+            if not chunk:
+                break
+            if remaining is not None:
+                remaining -= len(chunk)
+            pending += chunk
+            if b"\n" in chunk:
+                *lines, pending = pending.split(b"\n")
+                for line in lines:
+                    yield line.decode("utf-8", "surrogateescape") + "\n"
+    if pending:
+        yield pending.decode("utf-8", "surrogateescape")
+
+
+def _run_codex_pipe(served_path: Path, cmd: list[str]) -> int:
+    """The detached launcher drains the CLI's stderr before publishing its exit code."""
+    try:
+        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+    except OSError as exc:
+        print(f"{cmd[0]}: {exc.strerror}", file=sys.stderr)
+        code = 127 if isinstance(exc, FileNotFoundError) else 126
+    else:
+        with proc:
+            for line in _served_lines(_codex_pipe_lines(proc), served_path):
+                try:
+                    sys.stderr.buffer.write(line.encode("utf-8", "surrogateescape"))
+                except OSError:
+                    pass  # Keep draining if the log cannot be written.
+        code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    Path(os.environ["EXIT_FILE"]).write_text(f"{code}\n")
+    return 0
+
+
+def _served_summary(round_dir: Path) -> tuple[list[str], list[str], str | None]:
+    models, tiers = set(), set()
+    last_tier = None
+    try:
+        with (round_dir / "served.jsonl").open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(entry, dict):
+                    model, tier = _named(entry.get("model")), _named(entry.get("serviceTier"))
+                    if model:
+                        models.add(model)
+                    if tier:
+                        tiers.add(tier)
+                        last_tier = tier
+    except OSError:
+        pass
+    return sorted(models), sorted(tiers), last_tier
 
 
 def codex_command(model: str, prompt: str, session_id: str | None, mode: str, effort: str | None) -> list[str]:
@@ -2042,6 +2183,69 @@ def _kept_research(current: object, agent: str) -> dict:
     return research
 
 
+def _validated_trial(path: Path, value: object, providers: dict) -> dict:
+    where = f'{path}: "trial"'
+    if not isinstance(value, dict):
+        raise LoopError(f"{where} must be an object")
+    if not isinstance(value.get("name"), str) or not value["name"].strip():
+        raise LoopError(f'{where} "name" must be a non-empty string')
+    arms = value.get("arms")
+    if not isinstance(arms, list) or not arms or not all(isinstance(arm, str) for arm in arms):
+        raise LoopError(f'{where} "arms" must be a non-empty list of executor names')
+    for arm in arms:
+        if arm not in EXECUTORS and arm not in providers:
+            raise LoopError(f'{where} "arms" names unknown executor {arm!r}')
+    sizes = value.get("sizes")
+    if not isinstance(sizes, list) or not sizes or any(size not in ("S", "M", "L") for size in sizes):
+        raise LoopError(f'{where} "sizes" must be a non-empty list of S, M or L')
+    if not isinstance(value.get("seed"), str):
+        raise LoopError(f'{where} "seed" must be a string')
+    until = value.get("until")
+    if not isinstance(until, str) or len(until) != 10 or not until.isascii() or _parse_next(until) is None:
+        raise LoopError(f'{where} "until" must be a date in YYYY-MM-DD format')
+    return {key: value[key] for key in ("name", "arms", "sizes", "seed", "until")}
+
+
+def _trial_run_dir(d: Path) -> Path:
+    """Find the nearest declaring parent and use the current state layout for the assignment."""
+    runs = state_root() if d.parent.name == "cursor-loop" else d.parent
+    if "-" not in d.name:
+        return runs / d.name
+    roots = [runs]
+    if d.parent != runs:
+        roots.append(d.parent)
+    elif runs.parent.name == ".keryx":
+        try:
+            roots.append(legacy_root())
+        except LoopError:
+            pass
+    prospective = None if d.is_dir() else d
+    prefix = d.name.rpartition("-")[0]
+    while prefix:
+        for root in roots:
+            parent = root / prefix
+            if not parent.is_dir():
+                continue
+            slices, _ = _later_prefix_folders(parent, prospective=prospective, roots=roots, include_unstarted=True)
+            if d in slices:
+                return runs / prefix
+        prefix = prefix.rpartition("-")[0]
+    return runs / d.name
+
+
+def trial_arm(trial: dict, slug: str) -> str:
+    """Hash the given slug exactly. The caller resolves slice ownership first."""
+    digest = hashlib.sha256(f"{trial['seed']}:{slug}".encode()).hexdigest()
+    return trial["arms"][int(digest, 16) % len(trial["arms"])]
+
+
+def _active_trial(config: dict, at: dt.datetime) -> dict | None:
+    trial = config.get("trial")
+    if trial and at.date().isoformat() <= trial["until"]:
+        return trial
+    return None
+
+
 def _config_view(path: Path, data: object) -> dict:
     """The validated executor settings. Unknown keys are ignored. Every refusal names `path` first.
 
@@ -2077,8 +2281,11 @@ def _config_view(path: Path, data: object) -> dict:
     roots = data.get("roots", [])
     if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
         raise LoopError(f'{path}: "roots" must be a list of folders that hold repositories')
-    return {"executors": ladder, "order": order, "budget": budget, "resets": resets, "providers": providers,
-            "maxParallel": caps, "roots": roots, "research": _validated_research(path, data.get("research"))}
+    config = {"executors": ladder, "order": order, "budget": budget, "resets": resets, "providers": providers,
+              "maxParallel": caps, "roots": roots, "research": _validated_research(path, data.get("research"))}
+    if "trial" in data:
+        config["trial"] = _validated_trial(path, data["trial"], providers)
+    return config
 
 
 def load_config(environ: dict) -> dict:
@@ -3600,7 +3807,10 @@ def choose_executors(config: dict, environ: dict, at: dt.datetime, mode: str, si
 def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[dict], environ: dict) -> None:
     """Save cost.json and add a ledger line, only with the budget on. Never changes the round's outcome."""
     cost_path = r / "cost.json"
-    if cost_path.exists() or _budget_config(environ) is None:
+    if cost_path.exists():
+        return
+    config = _budget_config(environ)
+    if config is None:
         return
     try:
         after = None
@@ -3626,10 +3836,20 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
             overlap = bool(json.loads((r / "overlap.json").read_text()).get("overlap"))
         except (OSError, ValueError, AttributeError):
             pass
-        overlap = overlap or overlapped(environ, str(agent.get("runner") or ""), slug,
-                                        dt.datetime.now(dt.timezone.utc))
+        at = dt.datetime.now(dt.timezone.utc)
+        overlap = overlap or overlapped(environ, str(agent.get("runner") or ""), slug, at)
+        selection = _load_object(d / "trial.json")
+        run_slug = _named(selection.get("run")) or _trial_run_dir(d).name
         entry = {"runner": agent.get("runner", "cli"), "mode": brief_mode(prompt), "size": size,
-                 "status": run["status"], "at": now(), "overlap": overlap, **cost}
+                 "status": run["status"], "at": now(), "overlap": overlap, "slug": run_slug, **cost}
+        trial = _active_trial(config, at)
+        if (trial and size in trial["sizes"]
+                and selection.get("name") == trial["name"] and "excluded" not in selection):
+            if arm := _named(selection.get("arm")):
+                entry["trial"] = {"name": selection["name"], "arm": arm}
+        if agent.get("runnerKind") == "codex":
+            models, tiers, _ = _served_summary(r)
+            entry.update(servedModels=models, serviceTiers=tiers)
         try:
             cost_file = cost_path.open("x")  # only one concurrent wait can claim the round
         except FileExistsError:
@@ -3733,6 +3953,7 @@ def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
         agent["configDir"] = str(home)
         cmd = codex_command(agent["model"], prompt, agent.get("sessionId"), mode, provider.get("effort"))
         env.update(agent.get("env") or {})
+        env.setdefault("RUST_LOG", CODEX_RUST_LOG)
         return _spawn(r, agent, cmd, env, mode, "none (own CODEX_HOME)")
     if agent.get("runner") == "glm":
         settings = str(Path(agent["configDir"]) / "settings.json")
@@ -3757,8 +3978,11 @@ def _spawn(r: Path, agent: dict, cmd: list[str], env: dict, mode: str, mcp_disab
     out = (r / "events.ndjson").open("ab")
     err = (r / "stderr.log").open("ab")
     exit_file = r / "exit.code"
-    # The shell records the exit code, so `wait` can read it after this script has gone.
-    wrapper = ['/bin/sh', '-c', '"$@"; echo $? > "$EXIT_FILE"', "sh", *cmd]
+    # The detached wrapper records the exit code, so `wait` can read it after this script has gone.
+    if agent.get("runnerKind") == "codex":
+        wrapper = [sys.executable, "-u", str(Path(__file__).resolve()), "_codex-pipe", str(r / "served.jsonl"), *cmd]
+    else:
+        wrapper = ['/bin/sh', '-c', '"$@"; echo $? > "$EXIT_FILE"', "sh", *cmd]
     env["EXIT_FILE"] = str(exit_file)
     proc = subprocess.Popen(wrapper, cwd=agent["workspace"], stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                             env=env, start_new_session=True)
@@ -4549,6 +4773,79 @@ def _resets_line(config: dict, ladder: list[str], at: dt.datetime) -> str:
     return "order: resets, soonest first: " + ", ".join(parts)
 
 
+def _saved_trial_arm(record: dict, trial: dict) -> str | None:
+    arm = _named(record.get("arm"))
+    if record.get("name") == trial["name"] and "excluded" not in record and arm in trial["arms"]:
+        return arm
+    return None
+
+
+def _record_trial_selection(d: Path, run_dir: Path, trial: dict, available: list[str]) -> tuple[str, bool]:
+    """Record eligibility and return the arm and whether the slug already had that assignment."""
+    path = run_dir.with_name(d.name) / "trial.json"
+    run_path = run_dir / "trial.json"
+    state = run_dir.parent.parent
+    ensure_ignored(state)
+    with _locked_file(state / "trial-locks" / run_dir.name):
+        own = _load_object(path)
+        shared = _load_object(run_path) if path != run_path else own
+        own_arm = _saved_trial_arm(own, trial)
+        shared_arm = _saved_trial_arm(shared, trial)
+        arm = own_arm or shared_arm or trial_arm(trial, run_dir.name)
+        record = own
+        if not own_arm:
+            record = {"name": trial["name"], "run": run_dir.name}
+            if arm in available:
+                source = shared if shared_arm else trial
+                record.update(arm=arm, seed=source.get("seed", trial["seed"]), assignedAt=now())
+            else:
+                record.update(excluded=f"arm {arm} unavailable", at=now())
+        if path != run_path and arm in available and not run_path.exists():
+            _write_json_atomic(run_path, {**record, "run": run_dir.name}, ".trial-")
+        if record != own:
+            _write_json_atomic(path, record, ".trial-")
+        # Older rounds still read their own folder even though selection is also published in the current layout.
+        legacy_path = d / "trial.json"
+        if legacy_path != path and _load_object(legacy_path) != record:
+            _write_json_atomic(legacy_path, record, ".trial-")
+    return arm, own_arm is not None
+
+
+def _trial_executor_order(names: list[str], config: dict, args, at: dt.datetime) -> list[str]:
+    trial = _active_trial(config, at)
+    if not trial or getattr(args, "size", "M") not in trial["sizes"]:
+        return names
+    name = trial["name"]
+    slug = getattr(args, "slug", None)
+    if not slug:
+        print(f"trial {name}: pass --slug to assign an arm", file=sys.stderr)
+        return names
+    try:
+        d = slug_dir(slug, must_exist=False)
+    except LoopError:
+        try:
+            state_root()
+        except LoopError:
+            d = None  # The executor listing also works outside a repository.
+        else:
+            raise
+    if d is None:
+        run_slug = slug
+        arm, kept_assignment = trial_arm(trial, slug), False
+    else:
+        run_dir = _trial_run_dir(d)
+        run_slug = run_dir.name
+        arm, kept_assignment = _record_trial_selection(d, run_dir, trial, names)
+    if arm not in names:
+        detail = "stays assigned, falling back" if kept_assignment else "not in the trial"
+        print(f"trial {name}: arm {arm} unavailable — {slug} {detail}", file=sys.stderr)
+        return names
+    print(f"trial {name}: arm {arm} for {run_slug}", file=sys.stderr)
+    if d is None:
+        print("(not recorded: no repository)", file=sys.stderr)
+    return [arm, *(runner for runner in names if runner != arm)]
+
+
 def cmd_executors(args) -> int:
     """The ladder a session can use now. A runner at its usage limit is left out until that limit resets."""
     environ = dict(os.environ)
@@ -4630,14 +4927,16 @@ def cmd_executors(args) -> int:
                 print(f"{name}: out — blocked ({meter['reached']})", file=sys.stderr)
         for item in ranked:
             print(item["reason"], file=sys.stderr)
-        print("\n".join(item["name"] for item in ranked) if ranked else "inline")
+        names = _trial_executor_order([item["name"] for item in ranked], config, args, at)
+        print("\n".join(names) if names else "inline")
         return 0
     limited = limited_runners(environ, at)
     for name in ladder:
         if name in limited:
             print(f"{name}: usage limit until {limited[name]}; left out until then", file=sys.stderr)
     available = available_ladder(ladder, environ, at)
-    print("\n".join(available) if available else "inline")
+    names = _trial_executor_order(available, config, args, at)
+    print("\n".join(names) if names else "inline")
     return 0
 
 
@@ -5493,6 +5792,15 @@ def _mechanical_check_text(d: Path, slug: str) -> str:
         ("worktree", _worktree_line(where)),
         ("next", f"re-run the tests in {worktree}, then judge"),
     ]
+    if agent.get("runnerKind") == "codex":
+        models, _, tier = _served_summary(rnd)
+        if not models:
+            value = "not confirmed"
+        elif models != [agent.get("model")]:
+            value = f"MISMATCH requested {agent.get('model')}, served {', '.join(models)}"
+        else:
+            value = f"{models[0]} (tier {tier or 'unknown'})"
+        rows.append(("served", value))
     width = max(len(label) for label, _ in rows)
     heading = f"CHECK  {slug} {rnd.name} {status}  head {head[:12]}  base {base[:12]}"
     body = "\n".join(f"  {label:<{width}}  {value}" for label, value in rows)
@@ -7002,6 +7310,7 @@ def main(argv=None) -> int:
     ex = sub.add_parser("executors")
     ex.add_argument("--mode", metavar="MODE", help="with the budget on, rank by the cost of a round of this mode")
     ex.add_argument("--size", choices=["S", "M", "L"], default="M", help="the run's size (default M)")
+    ex.add_argument("--slug", metavar="SLUG", help="assign this run an arm when its size is in an active trial")
     ex.add_argument("--after", metavar="RUNNER",
                     help="print the next executor after this one that is not at a usage limit (inline = the coordinator)")
     budget = sub.add_parser("budget", help="show how much quota each executor has left")
@@ -7160,4 +7469,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["_codex-pipe"]:
+        sys.exit(_run_codex_pipe(Path(sys.argv[2]), sys.argv[3:]))
     sys.exit(main())
