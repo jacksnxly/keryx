@@ -122,6 +122,8 @@ class ServedRounds(unittest.TestCase):
                 logged = run_keryx(repo, env, "log", "--slug", slug, phase, decision, "test", "-", "-")
                 self.assertEqual(logged.returncode, 0, logged.stdout + logged.stderr)
 
+            assigned = run_keryx(repo, env, "executors", "--size", "M", "--slug", SLICE)
+            self.assertEqual(assigned.returncode, 0, assigned.stdout + assigned.stderr)
             self._finished_round(tmp, repo, head, env, SLICE, 0, [COMPLETED])
             self._finished_round(tmp, repo, head, env, "outside", 0, [])
             trial_row, outside_row = _json_lines(Path(env["KERYX_CONFIG"]).with_name("costs.jsonl"))
