@@ -1,6 +1,5 @@
 """Trial hints and streamed served-model diagnostics on the real command path."""
 
-import hashlib
 import json
 import os
 import sys
@@ -10,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from test_trial import RUN, SLICE, TRIAL, keryx, run_keryx, trial_machine
-from test_trial_served import COMPLETED, SOL, TERRA, TRACE, USAGE, WARNING, _frame
+from test_trial_served import COMPLETED, SERVED, SOL, TERRA, TRACE, USAGE, WARNING, _frame
 from test_field_adapter import LIMITED, brief
 from test_keryx import _two_commit_repo
 
@@ -33,7 +32,7 @@ class TrialHint(unittest.TestCase):
             (parent / "PLAN.md").write_text(f"Slice: {SLICE}\n")
             result = run_keryx(repo, trial_machine(tmp, trial=TRIAL), "executors", "--slug", SLICE)
             self.assertEqual(result.returncode, 0, result.stderr)
-            arm = keryx.trial_arm(TRIAL, SLICE)
+            arm = keryx.trial_arm(TRIAL, RUN)
             self.assertEqual(result.stdout.splitlines()[0], arm)
             self.assertIn(f"trial {TRIAL['name']}: arm {arm} for {RUN}", result.stderr.splitlines())
             self.assertTrue((parent / "trial.json").is_file())
@@ -49,12 +48,11 @@ class TrialHint(unittest.TestCase):
             self.assertEqual(own_record.read_bytes(), original)
 
 
-def _raw_arm(trial, run):
-    digest = hashlib.sha256(f"{trial['seed']}:{run}".encode()).hexdigest()
-    return trial["arms"][int(digest, 16) % len(trial["arms"])]
-
-
 class TrialSelection(unittest.TestCase):
+    def test_trial_arm_hashes_the_exact_slug(self):
+        self.assertEqual(keryx.trial_arm(TRIAL, "terra-executor-trial"), "subagent")
+        self.assertEqual(keryx.trial_arm(TRIAL, SLICE), "cli")
+
     def test_seed_changes_some_assignments(self):
         slugs = [f"run{i}" for i in range(32)]
         changed = {**TRIAL, "seed": "another-seed"}
@@ -66,7 +64,8 @@ class TrialSelection(unittest.TestCase):
             slug = "terra-executor-trial"
             result = run_keryx(tmp, trial_machine(tmp, trial=TRIAL), "executors", "--size", "M", "--slug", slug)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(f"trial {TRIAL['name']}: arm {_raw_arm(TRIAL, slug)} for {slug}", result.stderr.splitlines())
+            self.assertIn(f"trial {TRIAL['name']}: arm {keryx.trial_arm(TRIAL, slug)} for {slug}",
+                          result.stderr.splitlines())
             self.assertIn("(not recorded: no repository)", result.stderr)
             self.assertFalse((Path(tmp) / ".keryx").exists())
 
@@ -76,7 +75,7 @@ class TrialSelection(unittest.TestCase):
             slug = "terra-executor-trial"
             path = repo / ".keryx" / "runs" / slug / "trial.json"
             trial = {**TRIAL, "seed": "terra-2026-12-16"}
-            expected = _raw_arm(trial, slug)
+            expected = keryx.trial_arm(trial, slug)
             env = trial_machine(tmp, trial=trial)
             result = run_keryx(repo, env, "executors", "--size", "M", "--slug", slug)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -110,7 +109,7 @@ class TrialSelection(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             (runs / "hf-root" / "PLAN.md").write_text("Slice: hf-root-a\n")
 
-            arm = _raw_arm(trial, "hf-root")
+            arm = keryx.trial_arm(trial, "hf-root")
             for slug in ("hf-root", "hf-root-a"):
                 result = run_keryx(repo, env, "executors", "--size", "M", "--slug", slug)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -125,7 +124,7 @@ class ServedTraceBoundaries(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "served.jsonl"
             warning = "warning: could not parse tungstenite::protocol: Received message metadata\n"
-            quoted = COMPLETED.replace("TRACE tungstenite", "TRACE adapter: tungstenite")
+            quoted = COMPLETED.replace("TRACE tungstenite", "TRACE adapter::diagnostics: tungstenite")
             self.assertEqual(keryx.served_filter([warning, quoted], path), [warning, quoted])
             self.assertFalse(path.exists())
 
@@ -134,11 +133,38 @@ class ServedTraceBoundaries(unittest.TestCase):
             path = Path(tmp) / "served.jsonl"
             warning = "2026-12-16T13:50:53.953985Z WARN adapter: retrying\n"
             outside = "payload: ordinary diagnostic\n"
-            lines = [outside, f"{TRACE}: received frame\n", "<FRAME>\n", "final: true\n", "reserved: 0 0 0\n",
+            lines = [outside, f"{TRACE}::frame::frame: received frame\n", "<FRAME>\n", "final: true\n", "reserved: 0 0 0\n",
                      "opcode: TEXT\n", "length: 6\n", "payload length: 6\n", "payload: 0x7b227479706522\n", " \n",
                      f"{TRACE}: Received message {{invalid-json}}\n", warning, outside]
             self.assertEqual(keryx.served_filter(lines, path), [outside, warning, outside])
             self.assertFalse(path.exists())
+
+    def test_span_prefixed_received_message_is_recorded(self):
+        for prefix in ("a{b=c}:d:", "ws_round:"):
+            with self.subTest(prefix=prefix), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "served.jsonl"
+                trace = COMPLETED.replace("TRACE tungstenite", f"TRACE {prefix} tungstenite")
+                self.assertEqual(keryx.served_filter([trace], path), [])
+                self.assertEqual([json.loads(line) for line in path.read_text().splitlines()], [SERVED])
+
+    def test_multiline_received_message_is_dropped_until_next_log_record(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "served.jsonl"
+            boundary = "2026-12-16T13:50:53.953985Z WARN adapter: retrying\n"
+            lines = [f"{TRACE}: Received message {{\n", '  "type": "response.completed",\n',
+                     '  "response": {"output": ["synthetic frame body"]}\n', "}\n",
+                     "warning: continuation without a timestamp\n", boundary, WARNING]
+            self.assertEqual(keryx.served_filter(lines, path), [boundary, WARNING])
+            self.assertFalse(path.exists())
+
+    def test_complete_received_message_does_not_consume_payload_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "served.jsonl"
+            created = _frame("response.created", TERRA, "default", "in_progress", None)
+            ordinary = "payload: ordinary diagnostic\n"
+            self.assertEqual(keryx.served_filter([created, ordinary, COMPLETED, ordinary], path),
+                             [ordinary, ordinary])
+            self.assertEqual([json.loads(line) for line in path.read_text().splitlines()], [SERVED])
 
 
 class TrialAttribution(unittest.TestCase):
@@ -308,7 +334,9 @@ print({json.dumps(turn)!r})
             self.assertEqual(exclusion, {"name": trial["name"], "excluded": "arm subagent unavailable",
                                          "run": RUN, "at": exclusion["at"]})
 
-            self.assertIn(f"arm subagent unavailable — {RUN} not in the trial", self._select(repo, env, RUN).stderr)
+            self.assertIn(f"arm subagent unavailable — {RUN} stays assigned, falling back",
+                          self._select(repo, env, RUN).stderr)
+            self.assertEqual((runs / RUN / "trial.json").read_bytes(), root_record)
             config = Path(env["KERYX_CONFIG"])
             settings = json.loads(config.read_text())
             settings["trial"]["arms"].reverse()
@@ -318,6 +346,81 @@ print({json.dumps(turn)!r})
             enrolled = json.loads(record_path.read_text())
             self.assertEqual({key: enrolled[key] for key in expected}, expected)
             self.assertNotIn("excluded", enrolled)
+
+    def test_relisting_in_flight_round_keeps_assignment_when_arm_limits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            release = Path(tmp) / "release"
+            behavior = f"""deadline = time.monotonic() + 10
+while not Path({str(release)!r}).exists():
+    if time.monotonic() >= deadline:
+        sys.exit(3)
+    time.sleep(0.02)"""
+            trial = {**TRIAL, "arms": ["test-provider", "subagent"]}
+            repo, env, head = self._machine(tmp, behavior, login=False, budget=True, trial=trial,
+                                            executors=trial["arms"])
+            self._log(repo, env, RUN, "size", "M")
+            self.assertEqual(self._select(repo, env, RUN).stdout.splitlines()[0], "test-provider")
+            path = repo / ".keryx" / "runs" / RUN / "trial.json"
+            original = path.read_bytes()
+            folder = self._launch(tmp, repo, env, head, RUN)
+            try:
+                limits = Path(env["KERYX_CONFIG"]).with_name("limits.json")
+                limits.write_text(json.dumps({"test-provider": LIMITED["cli"]}))
+                selected = self._select(repo, env, RUN)
+                self.assertFalse((folder / "exit.code").exists())
+            finally:
+                release.touch()
+            self._wait(repo, env, folder, "--no-check")
+            row, = keryx.cost_samples(env)
+            self.assertEqual(row.get("trial"), {"name": trial["name"], "arm": "test-provider"})
+            self.assertIn(f"trial {trial['name']}: arm test-provider unavailable — {RUN} stays assigned, falling back",
+                          selected.stderr.splitlines())
+            self.assertEqual(selected.stdout.splitlines(), ["subagent"])
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_slice_selection_keeps_parent_exclusion_and_hashes_the_run_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = {**TRIAL, "arms": ["subagent", "test-provider"]}
+            repo, env, head = self._machine(tmp, "pass", login=False, budget=True, trial=trial,
+                                            executors=trial["arms"])
+            self._log(repo, env, RUN, "size", "M")
+            self._log(repo, env, RUN, "plan", f"dispatched {SLICE}")
+            runs = repo / ".keryx" / "runs"
+            limits = Path(env["KERYX_CONFIG"]).with_name("limits.json")
+            limits.write_text(json.dumps({"subagent": LIMITED["cli"]}))
+            self.assertIn(f"arm subagent unavailable — {RUN} not in the trial", self._select(repo, env, RUN).stderr)
+            path = runs / RUN / "trial.json"
+            excluded = path.read_bytes()
+            parent_round = self._launch(tmp, repo, env, head, RUN)
+
+            limits.unlink()
+            config = Path(env["KERYX_CONFIG"])
+            settings = json.loads(config.read_text())
+            settings["trial"]["arms"].reverse()
+            config.write_text(json.dumps(settings))
+            selected = self._select(repo, env, SLICE)
+            self._wait(repo, env, parent_round, "--no-check")
+            row, = keryx.cost_samples(env)
+            self.assertNotIn("trial", row)
+            self.assertEqual(path.read_bytes(), excluded)
+            arm = keryx.trial_arm(settings["trial"], RUN)
+            self.assertEqual(selected.stdout.splitlines()[0], arm)
+            self.assertEqual(json.loads((runs / SLICE / "trial.json").read_text())["arm"], arm)
+
+    def test_resized_round_outside_trial_sizes_has_no_trial_cost(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trial = {**TRIAL, "arms": ["test-provider"]}
+            repo, env, head = self._machine(tmp, "pass", login=False, budget=True, trial=trial)
+            self._log(repo, env, RUN, "size", "M")
+            self._select(repo, env, RUN)
+            folder = self._launch(tmp, repo, env, head, RUN)
+            self._log(repo, env, RUN, "size", "L")
+            result = run_keryx(repo, env, "executors", "--size", "L", "--slug", RUN)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self._wait(repo, env, folder, "--no-check")
+            row, = keryx.cost_samples(env)
+            self.assertEqual(row["size"], "L")
+            self.assertNotIn("trial", row)
 
     def test_previous_trial_record_is_replaced_and_costed_under_active_trial(self):
         cases = (("old", ["test-provider"]), ("new", ["test-provider"]), ("old", ["test-provider", "subagent"]))
@@ -346,7 +449,7 @@ print({json.dumps(turn)!r})
             env = trial_machine(tmp, trial=TRIAL)
             self._log(repo, env, RUN, "plan", f"dispatched {SLICE}")
             runs = repo / ".keryx" / "runs"
-            self.assertEqual(_raw_arm(TRIAL, RUN), "subagent")
+            self.assertEqual(keryx.trial_arm(TRIAL, RUN), "subagent")
             path = runs / SLICE / "trial.json"
             path.parent.mkdir()
             path.write_text(json.dumps({"name": TRIAL["name"], "arm": "cli", "run": RUN, "seed": TRIAL["seed"],
@@ -381,6 +484,7 @@ print({json.dumps(turn)!r})
         with tempfile.TemporaryDirectory() as tmp:
             trial = {**TRIAL, "arms": ["test-provider"]}
             repo, env, folder = self._create(tmp, "pass", slug=RUN, login=False, budget=True, trial=trial)
+            self._log(repo, env, RUN, "size", "M")
             exit_file = folder / "exit.code"
             self._wait_for(lambda: exit_file.exists() and exit_file.read_text().endswith("\n"),
                            "the fake did not exit before moving the legacy fixture")
