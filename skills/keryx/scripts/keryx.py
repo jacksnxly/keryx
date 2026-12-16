@@ -107,6 +107,7 @@ import calendar
 import contextlib
 import datetime as dt
 import fnmatch
+import hashlib
 import io
 import json
 import math
@@ -979,6 +980,120 @@ def write_glm_config(d: Path) -> Path:
 
 
 # ---------------------------------------------------------------- provider runner (codex exec)
+
+
+CODEX_RUST_LOG = "warn,tungstenite::protocol=trace,tungstenite::protocol::frame=off"
+_FRAME_TRACE = re.compile(r"^(?:\d{4}-\d\d-\d\dT\S+\s+)?TRACE\s+(?:.*?\s)?(?:tokio_)?tungstenite(?=[:\s])")
+_RECEIVED_FRAME = re.compile(r"\btungstenite::protocol:\s+Received message\b\s*(.*)")
+_TERMINAL_RESPONSES = ("response.completed", "response.failed", "response.incomplete")
+
+
+def _served_lines(lines_in, served_path: Path):
+    """Drain stderr one line at a time and keep only response metadata from terminal frames."""
+    for line in lines_in:
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", line) if "\x1b" in line else line
+        frame = _RECEIVED_FRAME.search(plain)
+        if not frame:
+            if not _FRAME_TRACE.match(plain):
+                yield line
+            continue
+        try:
+            payload = json.loads(frame[1])
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(payload, dict) or payload.get("type") not in _TERMINAL_RESPONSES:
+            continue
+        response = payload.get("response")
+        if not isinstance(response, dict):
+            continue
+        entry = {"event": payload["type"], "model": _named(response.get("model")),
+                 "serviceTier": _named(response.get("service_tier")), "status": _named(response.get("status")),
+                 "usage": response.get("usage") if isinstance(response.get("usage"), dict) else None}
+        try:
+            with served_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
+        except (OSError, RecursionError):
+            # A side record must not stop stderr from draining or change the CLI's exit.
+            continue
+
+
+def served_filter(lines_in, served_path: Path) -> list[str]:
+    return list(_served_lines(lines_in, served_path))
+
+
+def _codex_pipe_lines(proc):
+    import fcntl
+    import termios
+
+    fd = proc.stderr.fileno()
+    pending = b""
+    remaining = None
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while remaining != 0:
+            if remaining is None:
+                if proc.poll() is not None:
+                    # Descendants can inherit stderr. Drain the bytes the CLI could have written
+                    # before it exited, without waiting for its descendants to close the pipe.
+                    remaining = int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+                    if not remaining:
+                        break
+                elif not selector.select(0.1):
+                    continue
+            count = 65536 if remaining is None else min(65536, remaining)
+            chunk = os.read(fd, count)
+            if not chunk:
+                break
+            if remaining is not None:
+                remaining -= len(chunk)
+            pending += chunk
+            if b"\n" in chunk:
+                *lines, pending = pending.split(b"\n")
+                for line in lines:
+                    yield line.decode("utf-8", "surrogateescape") + "\n"
+    if pending:
+        yield pending.decode("utf-8", "surrogateescape")
+
+
+def _run_codex_pipe(served_path: Path, cmd: list[str]) -> int:
+    """The detached launcher drains the CLI's stderr before publishing its exit code."""
+    try:
+        proc = subprocess.Popen(cmd, stderr=subprocess.PIPE)
+    except OSError as exc:
+        print(f"{cmd[0]}: {exc.strerror}", file=sys.stderr)
+        code = 127 if isinstance(exc, FileNotFoundError) else 126
+    else:
+        with proc:
+            for line in _served_lines(_codex_pipe_lines(proc), served_path):
+                try:
+                    sys.stderr.buffer.write(line.encode("utf-8", "surrogateescape"))
+                except OSError:
+                    pass  # Keep draining if the log cannot be written.
+        code = proc.returncode if proc.returncode >= 0 else 128 - proc.returncode
+    Path(os.environ["EXIT_FILE"]).write_text(f"{code}\n")
+    return 0
+
+
+def _served_summary(round_dir: Path) -> tuple[list[str], list[str], str | None]:
+    models, tiers = set(), set()
+    last_tier = None
+    try:
+        with (round_dir / "served.jsonl").open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    entry = json.loads(line)
+                except (ValueError, RecursionError):
+                    continue
+                if isinstance(entry, dict):
+                    model, tier = _named(entry.get("model")), _named(entry.get("serviceTier"))
+                    if model:
+                        models.add(model)
+                    if tier:
+                        tiers.add(tier)
+                        last_tier = tier
+    except OSError:
+        pass
+    return sorted(models), sorted(tiers), last_tier
 
 
 def codex_command(model: str, prompt: str, session_id: str | None, mode: str, effort: str | None) -> list[str]:
@@ -2042,6 +2157,64 @@ def _kept_research(current: object, agent: str) -> dict:
     return research
 
 
+def _validated_trial(path: Path, value: object, providers: dict) -> dict:
+    where = f'{path}: "trial"'
+    if not isinstance(value, dict):
+        raise LoopError(f"{where} must be an object")
+    if not isinstance(value.get("name"), str) or not value["name"].strip():
+        raise LoopError(f'{where} "name" must be a non-empty string')
+    arms = value.get("arms")
+    if not isinstance(arms, list) or not arms or not all(isinstance(arm, str) for arm in arms):
+        raise LoopError(f'{where} "arms" must be a non-empty list of executor names')
+    for arm in arms:
+        if arm not in EXECUTORS and arm not in providers:
+            raise LoopError(f'{where} "arms" names unknown executor {arm!r}')
+    sizes = value.get("sizes")
+    if not isinstance(sizes, list) or not sizes or any(size not in ("S", "M", "L") for size in sizes):
+        raise LoopError(f'{where} "sizes" must be a non-empty list of S, M or L')
+    if not isinstance(value.get("seed"), str):
+        raise LoopError(f'{where} "seed" must be a string')
+    until = value.get("until")
+    if not isinstance(until, str) or len(until) != 10 or not until.isascii() or _parse_next(until) is None:
+        raise LoopError(f'{where} "until" must be a date in YYYY-MM-DD format')
+    return {key: value[key] for key in ("name", "arms", "sizes", "seed", "until")}
+
+
+def _trial_run_slug(slug: str, runs: Path | None = None) -> str:
+    """Use declared ownership in run state and the <run>-<name> convention without it."""
+    prefix = slug.rpartition("-")[0]
+    if runs is None or not prefix:
+        return prefix or slug
+    candidate = slug
+    while "-" in candidate:
+        candidate = candidate.rpartition("-")[0]
+        parent = runs / candidate
+        for name in ("PLAN.md", "decisions.tsv"):
+            try:
+                text = (parent / name).read_text(errors="replace")
+            except OSError:
+                continue
+            if re.search(rf"(?<![\w-]){re.escape(slug)}(?![\w-])", text):
+                return candidate
+    return slug
+
+
+def _trial_arm_for_run(trial: dict, run_slug: str) -> str:
+    digest = hashlib.sha256(f"{trial['seed']}:{run_slug}".encode()).hexdigest()
+    return trial["arms"][int(digest, 16) % len(trial["arms"])]
+
+
+def trial_arm(trial: dict, slug: str) -> str:
+    return _trial_arm_for_run(trial, _trial_run_slug(slug))
+
+
+def _active_trial(config: dict, size: str | None, at: dt.datetime) -> dict | None:
+    trial = config.get("trial")
+    if trial and size in trial["sizes"] and at.date().isoformat() <= trial["until"]:
+        return trial
+    return None
+
+
 def _config_view(path: Path, data: object) -> dict:
     """The validated executor settings. Unknown keys are ignored. Every refusal names `path` first.
 
@@ -2077,8 +2250,11 @@ def _config_view(path: Path, data: object) -> dict:
     roots = data.get("roots", [])
     if not isinstance(roots, list) or not all(isinstance(root, str) for root in roots):
         raise LoopError(f'{path}: "roots" must be a list of folders that hold repositories')
-    return {"executors": ladder, "order": order, "budget": budget, "resets": resets, "providers": providers,
-            "maxParallel": caps, "roots": roots, "research": _validated_research(path, data.get("research"))}
+    config = {"executors": ladder, "order": order, "budget": budget, "resets": resets, "providers": providers,
+              "maxParallel": caps, "roots": roots, "research": _validated_research(path, data.get("research"))}
+    if "trial" in data:
+        config["trial"] = _validated_trial(path, data["trial"], providers)
+    return config
 
 
 def load_config(environ: dict) -> dict:
@@ -3600,7 +3776,10 @@ def choose_executors(config: dict, environ: dict, at: dt.datetime, mode: str, si
 def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[dict], environ: dict) -> None:
     """Save cost.json and add a ledger line, only with the budget on. Never changes the round's outcome."""
     cost_path = r / "cost.json"
-    if cost_path.exists() or _budget_config(environ) is None:
+    if cost_path.exists():
+        return
+    config = _budget_config(environ)
+    if config is None:
         return
     try:
         after = None
@@ -3626,10 +3805,18 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
             overlap = bool(json.loads((r / "overlap.json").read_text()).get("overlap"))
         except (OSError, ValueError, AttributeError):
             pass
-        overlap = overlap or overlapped(environ, str(agent.get("runner") or ""), slug,
-                                        dt.datetime.now(dt.timezone.utc))
+        at = dt.datetime.now(dt.timezone.utc)
+        overlap = overlap or overlapped(environ, str(agent.get("runner") or ""), slug, at)
+        run_slug = _trial_run_slug(d.name, d.parent)
         entry = {"runner": agent.get("runner", "cli"), "mode": brief_mode(prompt), "size": size,
-                 "status": run["status"], "at": now(), "overlap": overlap, **cost}
+                 "status": run["status"], "at": now(), "overlap": overlap, "slug": run_slug, **cost}
+        trial_size = run_size(d.with_name(run_slug)) if size is None and run_slug != d.name else size
+        trial = _active_trial(config, trial_size, at)
+        if trial:
+            entry["trial"] = {"name": trial["name"], "arm": _trial_arm_for_run(trial, run_slug)}
+        if agent.get("runnerKind") == "codex":
+            models, tiers, _ = _served_summary(r)
+            entry.update(servedModels=models, serviceTiers=tiers)
         try:
             cost_file = cost_path.open("x")  # only one concurrent wait can claim the round
         except FileExistsError:
@@ -3733,6 +3920,7 @@ def cli_launch(d: Path, r: Path, agent: dict, prompt: str, mode: str) -> int:
         agent["configDir"] = str(home)
         cmd = codex_command(agent["model"], prompt, agent.get("sessionId"), mode, provider.get("effort"))
         env.update(agent.get("env") or {})
+        env.setdefault("RUST_LOG", CODEX_RUST_LOG)
         return _spawn(r, agent, cmd, env, mode, "none (own CODEX_HOME)")
     if agent.get("runner") == "glm":
         settings = str(Path(agent["configDir"]) / "settings.json")
@@ -3757,8 +3945,11 @@ def _spawn(r: Path, agent: dict, cmd: list[str], env: dict, mode: str, mcp_disab
     out = (r / "events.ndjson").open("ab")
     err = (r / "stderr.log").open("ab")
     exit_file = r / "exit.code"
-    # The shell records the exit code, so `wait` can read it after this script has gone.
-    wrapper = ['/bin/sh', '-c', '"$@"; echo $? > "$EXIT_FILE"', "sh", *cmd]
+    # The detached wrapper records the exit code, so `wait` can read it after this script has gone.
+    if agent.get("runnerKind") == "codex":
+        wrapper = [sys.executable, "-u", str(Path(__file__).resolve()), "_codex-pipe", str(r / "served.jsonl"), *cmd]
+    else:
+        wrapper = ['/bin/sh', '-c', '"$@"; echo $? > "$EXIT_FILE"', "sh", *cmd]
     env["EXIT_FILE"] = str(exit_file)
     proc = subprocess.Popen(wrapper, cwd=agent["workspace"], stdout=out, stderr=err, stdin=subprocess.DEVNULL,
                             env=env, start_new_session=True)
@@ -4549,6 +4740,32 @@ def _resets_line(config: dict, ladder: list[str], at: dt.datetime) -> str:
     return "order: resets, soonest first: " + ", ".join(parts)
 
 
+def _trial_executor_order(names: list[str], config: dict, args, at: dt.datetime) -> list[str]:
+    trial = _active_trial(config, getattr(args, "size", "M"), at)
+    if not trial:
+        return names
+    name = trial["name"]
+    slug = getattr(args, "slug", None)
+    if not slug:
+        print(f"trial {name}: pass --slug to assign an arm", file=sys.stderr)
+        return names
+    d = None
+    if "-" in slug:
+        try:
+            d = slug_dir(slug, must_exist=False)
+        except LoopError:
+            pass  # The executor listing also works outside a repository.
+    run_slug = _trial_run_slug(slug, d.parent if d else None)
+    if d and run_slug == slug and not d.is_dir():
+        run_slug = _trial_run_slug(slug)
+    arm = _trial_arm_for_run(trial, run_slug)
+    if arm not in names:
+        print(f"trial {name}: arm {arm} unavailable — {slug} not in the trial", file=sys.stderr)
+        return names
+    print(f"trial {name}: arm {arm} for {run_slug}", file=sys.stderr)
+    return [arm, *(runner for runner in names if runner != arm)]
+
+
 def cmd_executors(args) -> int:
     """The ladder a session can use now. A runner at its usage limit is left out until that limit resets."""
     environ = dict(os.environ)
@@ -4630,14 +4847,16 @@ def cmd_executors(args) -> int:
                 print(f"{name}: out — blocked ({meter['reached']})", file=sys.stderr)
         for item in ranked:
             print(item["reason"], file=sys.stderr)
-        print("\n".join(item["name"] for item in ranked) if ranked else "inline")
+        names = _trial_executor_order([item["name"] for item in ranked], config, args, at)
+        print("\n".join(names) if names else "inline")
         return 0
     limited = limited_runners(environ, at)
     for name in ladder:
         if name in limited:
             print(f"{name}: usage limit until {limited[name]}; left out until then", file=sys.stderr)
     available = available_ladder(ladder, environ, at)
-    print("\n".join(available) if available else "inline")
+    names = _trial_executor_order(available, config, args, at)
+    print("\n".join(names) if names else "inline")
     return 0
 
 
@@ -5496,6 +5715,15 @@ def _mechanical_check_text(d: Path, slug: str) -> str:
     width = max(len(label) for label, _ in rows)
     heading = f"CHECK  {slug} {rnd.name} {status}  head {head[:12]}  base {base[:12]}"
     body = "\n".join(f"  {label:<{width}}  {value}" for label, value in rows)
+    if agent.get("runnerKind") == "codex":
+        models, _, tier = _served_summary(rnd)
+        if not models:
+            value = "not confirmed"
+        elif models != [agent.get("model")]:
+            value = f"MISMATCH requested {agent.get('model')}, served {', '.join(models)}"
+        else:
+            value = f"{models[0]} (tier {tier or 'unknown'})"
+        body += f"\n  served  {value}"
     return f"{heading}\n{body}"
 
 
@@ -7002,6 +7230,7 @@ def main(argv=None) -> int:
     ex = sub.add_parser("executors")
     ex.add_argument("--mode", metavar="MODE", help="with the budget on, rank by the cost of a round of this mode")
     ex.add_argument("--size", choices=["S", "M", "L"], default="M", help="the run's size (default M)")
+    ex.add_argument("--slug", metavar="SLUG", help="assign this run an arm when its size is in an active trial")
     ex.add_argument("--after", metavar="RUNNER",
                     help="print the next executor after this one that is not at a usage limit (inline = the coordinator)")
     budget = sub.add_parser("budget", help="show how much quota each executor has left")
@@ -7160,4 +7389,6 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["_codex-pipe"]:
+        sys.exit(_run_codex_pipe(Path(sys.argv[2]), sys.argv[3:]))
     sys.exit(main())
