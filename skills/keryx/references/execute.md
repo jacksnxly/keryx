@@ -60,7 +60,7 @@ With the budget on, pick the executor for a round with `keryx.py executors --mod
 
 Each login's reset credits show in `budget` as `credits` (available count) and `creditExpires` (soonest expiry). When no executor fits, `executors --mode` spends a login's credit only if its weekly window is used up and the credit would expire within 3 days, and only under the owner's `reset-credits allow` grant (default `ask`: it prints `keryx.py budget --spend-credit <name>` instead). Each spend is logged to `credits.jsonl` beside the config, never with the credit id. `keryx.py budget --spend-credit <name>` is the owner's own command: it spends that login's soonest-expiring available credit and is refused inside an executor round.
 
-Use `keryx.py executors --slug <slug> --size <S|M|L>` with the optional `trial` config block (`name`, `arms`, `sizes`, `seed`, `until`) to put the run's assigned arm first when the trial covers that size and the arm is available.
+Use `keryx.py executors --slug <slug> --size <S|M|L>` with the optional `trial` config block (`name`, `arms`, `sizes`, `seed`, `until`) to put the run's assigned arm first when the trial covers that size and the arm is available. The assignment is stored in the run's `trial.json` and is final.
 
 ### The plan that resets first
 

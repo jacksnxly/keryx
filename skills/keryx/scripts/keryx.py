@@ -347,8 +347,10 @@ def slug_dir(slug: str, *, must_exist: bool = True) -> Path:
     except LoopError:  # no repository here (state_root may be pointed elsewhere): no legacy run either
         pass
     else:
-        if legacy.is_dir() and not d.is_dir():
-            d = legacy
+        if legacy.is_dir():
+            # A trial record lives in the current layout even when the round still lives in the old one.
+            if not d.is_dir() or all(p.name == "trial.json" or p.match(".trial-*.tmp") for p in d.iterdir()):
+                d = legacy
     if must_exist and not (d / "agent.json").exists():
         raise LoopError(f"no loop state for {slug!r} at {d} (run `create` first)")
     return d
@@ -595,18 +597,19 @@ def unnamed_later_runs(d: Path) -> list[Path]:
     return [f for f in _later_prefix_folders(d)[1] if rounds(f)]
 
 
-def _later_prefix_folders(d: Path) -> tuple[list[Path], list[Path]]:
+def _later_prefix_folders(d: Path, *, prospective: Path | None = None, roots: list[Path] | None = None,
+                          include_unstarted: bool = False) -> tuple[list[Path], list[Path]]:
     """(named, unnamed): the <slug>-<name> folders, in either layout, whose log starts no earlier than the run's,
-    split by whether the run names them."""
+    split by whether the run names them. A prospective slice has no start time yet."""
     rows = read_log_rows(d)
-    if not rows:
+    if not rows and prospective is None and not include_unstarted:
         return [], []
 
-    def started(folder: Path) -> str:
+    def started_later(folder: Path) -> bool:
         first = read_log_rows(folder)
-        return first[0][1][0] if first else ""
+        return first[0][1][0] >= own if first else include_unstarted or not own
 
-    own = rows[0][1][0]
+    own = rows[0][1][0] if rows else ""
     # a hotfix's follow-ups are separate runs, never its slices; an ordinary run has no follow-ups to set aside
     follow_ups = ({slug for slug, _ in standing_followups(rows, standing_rulings(rows))} if is_hotfix_run(rows)
                   else set())  # a row dropped by a ruling sets nothing aside
@@ -617,14 +620,18 @@ def _later_prefix_folders(d: Path) -> tuple[list[Path], list[Path]]:
     named = (d / "PLAN.md").read_text() if (d / "PLAN.md").exists() else ""
     named += "\n" + "\n".join("\t".join(c) for _, c in rows)
     later = []
-    roots = [state_root()]
-    try:
-        roots.append(legacy_root())
-    except LoopError:  # no repository here: only the state root can hold a slice
-        pass
+    if roots is None:
+        roots = [state_root()]
+        try:
+            roots.append(legacy_root())
+        except LoopError:  # no repository here: only the state root can hold a slice
+            pass
     for root in roots:
         later += [s for s in sorted(root.glob(f"{d.name}-*"))
-                  if s.is_dir() and len(s.name) > len(d.name) + 1 and started(s) >= own and not a_follow_up(s.name)]
+                  if s.is_dir() and len(s.name) > len(d.name) + 1 and started_later(s) and not a_follow_up(s.name)]
+    if (prospective is not None and prospective not in later and prospective.name.startswith(f"{d.name}-")
+            and len(prospective.name) > len(d.name) + 1 and not a_follow_up(prospective.name)):
+        later.append(prospective)
     is_named = [bool(re.search(rf"(?<![\w-]){re.escape(s.name)}(?![\w-])", named)) for s in later]
     return (sorted((s for s, n in zip(later, is_named) if n), key=lambda s: s.name),
             sorted((s for s, n in zip(later, is_named) if not n), key=lambda s: s.name))
@@ -983,19 +990,31 @@ def write_glm_config(d: Path) -> Path:
 
 
 CODEX_RUST_LOG = "warn,tungstenite::protocol=trace,tungstenite::protocol::frame=off"
-_FRAME_TRACE = re.compile(r"^(?:\d{4}-\d\d-\d\dT\S+\s+)?TRACE\s+(?:.*?\s)?(?:tokio_)?tungstenite(?=[:\s])")
-_RECEIVED_FRAME = re.compile(r"\btungstenite::protocol:\s+Received message\b\s*(.*)")
+_LOG_TIMESTAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)"
+_LOG_RECORD = re.compile(rf"^(?:{_LOG_TIMESTAMP}\s+(?:TRACE|DEBUG|INFO|WARN|ERROR)\b"
+                         r"|(?:warning|warn|error|info|debug|trace|note):)", re.IGNORECASE)
+_FRAME_TRACE = re.compile(rf"^(?:{_LOG_TIMESTAMP}\s+)?TRACE\s+"
+                          r"(?:(?:[\w.-]+\{.*?\}:)+\s+)?"
+                          r"(?P<target>(?:tokio_)?tungstenite(?:::\w+)*):\s*(?P<message>.*)")
+_RECEIVED_FRAME = re.compile(r"^Received message\b\s*(.*)")
 _TERMINAL_RESPONSES = ("response.completed", "response.failed", "response.incomplete")
 
 
 def _served_lines(lines_in, served_path: Path):
     """Drain stderr one line at a time and keep only response metadata from terminal frames."""
+    in_trace = False
     for line in lines_in:
         plain = re.sub(r"\x1b\[[0-9;]*m", "", line) if "\x1b" in line else line
-        frame = _RECEIVED_FRAME.search(plain)
+        trace = _FRAME_TRACE.match(plain)
+        if not trace:
+            if in_trace and not _LOG_RECORD.match(plain):
+                continue
+            in_trace = False
+            yield line
+            continue
+        in_trace = True
+        frame = _RECEIVED_FRAME.match(trace["message"]) if trace["target"] == "tungstenite::protocol" else None
         if not frame:
-            if not _FRAME_TRACE.match(plain):
-                yield line
             continue
         try:
             payload = json.loads(frame[1])
@@ -2180,23 +2199,33 @@ def _validated_trial(path: Path, value: object, providers: dict) -> dict:
     return {key: value[key] for key in ("name", "arms", "sizes", "seed", "until")}
 
 
-def _trial_run_slug(slug: str, runs: Path | None = None) -> str:
-    """Use declared ownership in run state and the <run>-<name> convention without it."""
-    prefix = slug.rpartition("-")[0]
-    if runs is None or not prefix:
-        return prefix or slug
-    candidate = slug
-    while "-" in candidate:
-        candidate = candidate.rpartition("-")[0]
-        parent = runs / candidate
-        for name in ("PLAN.md", "decisions.tsv"):
-            try:
-                text = (parent / name).read_text(errors="replace")
-            except OSError:
+def _trial_run_dir(d: Path) -> Path:
+    """Find the nearest declaring parent and use the current state layout for the assignment."""
+    runs = state_root() if d.parent.name == "cursor-loop" else d.parent
+    if "-" not in d.name:
+        return runs / d.name
+    roots = [runs]
+    if d.parent != runs:
+        roots.append(d.parent)
+    elif runs.parent.name == ".keryx":
+        try:
+            roots.append(legacy_root())
+        except LoopError:
+            pass
+    prospective = None if d.is_dir() else d
+    prefix = d.name.rpartition("-")[0]
+    while prefix:
+        assigned = (runs / prefix / "trial.json").is_file()
+        for root in roots:
+            parent = root / prefix
+            if not parent.is_dir():
                 continue
-            if re.search(rf"(?<![\w-]){re.escape(slug)}(?![\w-])", text):
-                return candidate
-    return slug
+            slices, _ = _later_prefix_folders(parent, prospective=prospective, roots=roots,
+                                             include_unstarted=assigned)
+            if d in slices:
+                return runs / prefix
+        prefix = prefix.rpartition("-")[0]
+    return runs / d.name
 
 
 def _trial_arm_for_run(trial: dict, run_slug: str) -> str:
@@ -2205,12 +2234,13 @@ def _trial_arm_for_run(trial: dict, run_slug: str) -> str:
 
 
 def trial_arm(trial: dict, slug: str) -> str:
-    return _trial_arm_for_run(trial, _trial_run_slug(slug))
+    """Pure assignment for the <run>-<name> naming convention, without repository state."""
+    return _trial_arm_for_run(trial, slug.rpartition("-")[0] or slug)
 
 
-def _active_trial(config: dict, size: str | None, at: dt.datetime) -> dict | None:
+def _active_trial(config: dict, at: dt.datetime) -> dict | None:
     trial = config.get("trial")
-    if trial and size in trial["sizes"] and at.date().isoformat() <= trial["until"]:
+    if trial and at.date().isoformat() <= trial["until"]:
         return trial
     return None
 
@@ -2612,8 +2642,8 @@ def _write_limits(path: Path, data: dict) -> None:
         raise
 
 
-def _write_json_atomic(path: Path, data: dict, prefix: str) -> None:
-    """Publish a JSON file by replacing it, so a reader never sees a torn write."""
+def _write_json_atomic(path: Path, data: dict, prefix: str, *, replace: bool = True) -> None:
+    """Publish a complete JSON file, optionally failing if another writer already published it."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
     tmp = Path(tmp_name)
@@ -2621,7 +2651,11 @@ def _write_json_atomic(path: Path, data: dict, prefix: str) -> None:
         with os.fdopen(fd, "w") as handle:
             json.dump(data, handle, indent=2, sort_keys=True)
             handle.write("\n")
-        os.replace(tmp, path)
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
+            tmp.unlink()
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -3807,13 +3841,14 @@ def _record_round_cost(d: Path, agent: dict, r: Path, run: dict, events: list[di
             pass
         at = dt.datetime.now(dt.timezone.utc)
         overlap = overlap or overlapped(environ, str(agent.get("runner") or ""), slug, at)
-        run_slug = _trial_run_slug(d.name, d.parent)
+        run_dir = _trial_run_dir(d)
         entry = {"runner": agent.get("runner", "cli"), "mode": brief_mode(prompt), "size": size,
-                 "status": run["status"], "at": now(), "overlap": overlap, "slug": run_slug, **cost}
-        trial_size = run_size(d.with_name(run_slug)) if size is None and run_slug != d.name else size
-        trial = _active_trial(config, trial_size, at)
+                 "status": run["status"], "at": now(), "overlap": overlap, "slug": run_dir.name, **cost}
+        trial = _active_trial(config, at)
         if trial:
-            entry["trial"] = {"name": trial["name"], "arm": _trial_arm_for_run(trial, run_slug)}
+            assignment = _load_object(run_dir / "trial.json")
+            if assignment.get("name") == trial["name"] and _named(assignment.get("arm")):
+                entry["trial"] = {"name": assignment["name"], "arm": assignment["arm"]}
         if agent.get("runnerKind") == "codex":
             models, tiers, _ = _served_summary(r)
             entry.update(servedModels=models, serviceTiers=tiers)
@@ -4741,28 +4776,45 @@ def _resets_line(config: dict, ladder: list[str], at: dt.datetime) -> str:
 
 
 def _trial_executor_order(names: list[str], config: dict, args, at: dt.datetime) -> list[str]:
-    trial = _active_trial(config, getattr(args, "size", "M"), at)
-    if not trial:
+    trial = _active_trial(config, at)
+    if not trial or getattr(args, "size", "M") not in trial["sizes"]:
         return names
     name = trial["name"]
     slug = getattr(args, "slug", None)
     if not slug:
         print(f"trial {name}: pass --slug to assign an arm", file=sys.stderr)
         return names
-    d = None
-    if "-" in slug:
+    try:
+        d = slug_dir(slug, must_exist=False)
+    except LoopError:
         try:
-            d = slug_dir(slug, must_exist=False)
+            state_root()
         except LoopError:
-            pass  # The executor listing also works outside a repository.
-    run_slug = _trial_run_slug(slug, d.parent if d else None)
-    if d and run_slug == slug and not d.is_dir():
-        run_slug = _trial_run_slug(slug)
-    arm = _trial_arm_for_run(trial, run_slug)
+            d = None  # The executor listing also works outside a repository.
+        else:
+            raise
+    run_dir = _trial_run_dir(d) if d is not None else None
+    run_slug = run_dir.name if run_dir is not None else slug
+    path = run_dir / "trial.json" if run_dir is not None else None
+    assignment = _load_object(path) if path is not None else {}
+    if not assignment:
+        arm = _trial_arm_for_run(trial, run_slug)
+        assignment = {"name": name, "arm": arm, "seed": trial["seed"], "run": run_slug, "assignedAt": now()}
+        if path is not None and arm in names:
+            ensure_ignored(run_dir.parent.parent)
+            try:
+                _write_json_atomic(path, assignment, ".trial-", replace=False)
+            except FileExistsError:
+                assignment = _load_object(path)  # A concurrent selection published the final arm.
+    name, arm = _named(assignment.get("name")), _named(assignment.get("arm"))
+    if not name or not arm:
+        raise LoopError(f"{path}: trial assignment needs a name and an arm")
     if arm not in names:
         print(f"trial {name}: arm {arm} unavailable — {slug} not in the trial", file=sys.stderr)
         return names
     print(f"trial {name}: arm {arm} for {run_slug}", file=sys.stderr)
+    if path is None:
+        print("(not recorded: no repository)", file=sys.stderr)
     return [arm, *(runner for runner in names if runner != arm)]
 
 
@@ -5712,9 +5764,6 @@ def _mechanical_check_text(d: Path, slug: str) -> str:
         ("worktree", _worktree_line(where)),
         ("next", f"re-run the tests in {worktree}, then judge"),
     ]
-    width = max(len(label) for label, _ in rows)
-    heading = f"CHECK  {slug} {rnd.name} {status}  head {head[:12]}  base {base[:12]}"
-    body = "\n".join(f"  {label:<{width}}  {value}" for label, value in rows)
     if agent.get("runnerKind") == "codex":
         models, _, tier = _served_summary(rnd)
         if not models:
@@ -5723,7 +5772,10 @@ def _mechanical_check_text(d: Path, slug: str) -> str:
             value = f"MISMATCH requested {agent.get('model')}, served {', '.join(models)}"
         else:
             value = f"{models[0]} (tier {tier or 'unknown'})"
-        body += f"\n  served  {value}"
+        rows.append(("served", value))
+    width = max(len(label) for label, _ in rows)
+    heading = f"CHECK  {slug} {rnd.name} {status}  head {head[:12]}  base {base[:12]}"
+    body = "\n".join(f"  {label:<{width}}  {value}" for label, value in rows)
     return f"{heading}\n{body}"
 
 
