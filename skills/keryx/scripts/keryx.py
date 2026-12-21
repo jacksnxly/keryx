@@ -457,8 +457,8 @@ def round_modes(d: Path) -> list[str | None]:
         except OSError:
             modes.append(None)
             continue
-        match = re.search(r"(?im)^Mode:\s*(\S+)", text)
-        modes.append(match.group(1).upper() if match else None)
+        mode = brief_mode(text)
+        modes.append(None if mode == "UNKNOWN" else mode)
     return modes
 
 
@@ -3481,13 +3481,30 @@ def round_cost(before: dict | None, after: dict | None, events: list[dict], minu
     return {"windows": windows, "tokens": tokens, "minutes": minutes}
 
 
+_MODE_WORD = r"(?:TESTS(?:[- ]ONLY)?|IMPLEMENT|FIX|QA|PLAN)\b"
+_MODE_LINE = re.compile(r"mode:\s*(\S.*)", re.I)
+_MODE_INLINE = re.compile(rf"\bMode[:\s]\s*({_MODE_WORD}.*)")
+_MODE_TITLE = re.compile(rf"[,(]\s*({_MODE_WORD}.*)")
+
+
+def mode_text(text: str) -> str:
+    """A brief's mode with the rest of its line, "" when it names none. A line that starts with `Mode:` wins; then
+    `Mode` and a known mode anywhere in a line; then a title that has one after a comma or a bracket ("# …, IMPLEMENT"). The one reader
+    for the cost ledger and the outcomes (seen 2026-12-17: two readers disagreed and 303 rounds of a day had no mode)."""
+    lines = [line.strip().replace("**", "") for line in text.splitlines()]
+    found = (next((m for line in lines if (m := _MODE_LINE.match(line))), None)
+             or next((m for line in lines if (m := _MODE_INLINE.search(line))), None)
+             or next((m for line in lines[:1] if line.startswith("#") and (m := _MODE_TITLE.search(line))), None))
+    if found is None:
+        return ""
+    mode = found.group(1).strip()
+    return mode[:-1] if mode.endswith(")") and mode.count(")") > mode.count("(") else mode
+
+
 def brief_mode(text: str) -> str:
-    """The first word after `Mode` on the first line that has it, upper-cased; UNKNOWN when there is none."""
-    for line in text.splitlines():
-        match = re.search(r"\bMode[:\s]+([A-Za-z][\w-]*)", line)
-        if match:
-            return match.group(1).upper()
-    return "UNKNOWN"
+    """The first word of the brief's mode, upper-cased; UNKNOWN when there is none."""
+    match = re.match(r"[A-Za-z][\w-]*", mode_text(text))
+    return match.group(0).upper() if match else "UNKNOWN"
 
 
 def _costs_path(environ: dict) -> Path:
@@ -7142,20 +7159,14 @@ def _named(value) -> str | None:
 
 
 def _prompt_mode(round_dir: Path) -> str:
-    """The text after the first Mode: line of prompt.md, else unknown.
+    """The mode text of the round's brief (see mode_text), else unknown.
 
     The whole remainder of the line counts, so "TESTS-ONLY then IMPLEMENT" contains IMPLEMENT.
     """
     try:
-        lines = (round_dir / "prompt.md").read_text().splitlines()
-    except (OSError, ValueError):
+        return mode_text((round_dir / "prompt.md").read_text(errors="replace")) or "unknown"
+    except OSError:
         return "unknown"
-    for line in lines:
-        stripped = line.strip()
-        if stripped.lower().startswith("mode:"):
-            mode = stripped.split(":", 1)[1].strip()
-            return mode or "unknown"
-    return "unknown"
 
 
 def _round_runner(run: dict, agent_runner: str | None) -> str:
