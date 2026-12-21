@@ -914,7 +914,8 @@ def cli_env(base: dict) -> dict:
     """The implementer's environment: no cluster credentials, no SSH agent, pushes go nowhere."""
     env = {k: v for k, v in base.items() if k not in ("SSH_AUTH_SOCK", "KUBECONFIG", "GH_TOKEN", "GITHUB_TOKEN")}
     env["KUBECONFIG"] = "/dev/null"
-    env["PATH"] = os.path.expanduser("~/.local/bin") + os.pathsep + base.get("PATH", "")
+    home = base.get("HOME") or os.path.expanduser("~")  # the home it was given: a test's own home has no real CLI
+    env["PATH"] = os.path.join(home, ".local", "bin") + os.pathsep + base.get("PATH", "")
     env.update(NO_PUSH_ENV)
     env.update(EXECUTOR_ENV)
     return env
