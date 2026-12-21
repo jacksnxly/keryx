@@ -835,6 +835,12 @@ FINDING_TAIL = re.compile(r"\s*(?:—|–|--|-)\s*(P[0-3])\s*(?:—|–|--|-)\s*
 FINDING_HEADER = re.compile(r"^(Head|Reach|Spec|Findings|Tests):")
 
 
+def run_files(folder: Path, pattern: str) -> list[Path]:
+    """The folder's files that match, by name, without the binary `._name` copies macOS leaves beside each file
+    on another disk: a run that moved machines had one per findings file, each counted as a review round."""
+    return sorted(p for p in folder.glob(pattern) if not p.name.startswith("._"))
+
+
 def review_findings(text: str) -> dict:
     """Parse a reviewer's findings file: the reviewed head, a count per grade, and every way the file is
     not well-formed (the brief tells the reviewer the exact shape to write)."""
@@ -5704,7 +5710,7 @@ def cmd_locked(args) -> int:
     """Check locked test blocks: <state>/locked/<n>.json = {"path": ..., "block": ...}."""
     d = slug_dir(args.slug)
     head = resolve_head(d, args.ref)
-    specs = sorted(inherited(d, "locked").glob("*.json"))
+    specs = run_files(inherited(d, "locked"), "*.json")
     if not specs:
         print("no locked test blocks registered (write <state>/locked/NN.json)")
         return 1
@@ -5735,7 +5741,7 @@ def _capture_stdout(fn, args) -> tuple[int, str]:
 
 def _locked_check_line(d: Path, args) -> str:
     """`N/M intact`, plus any CHANGED or MISSING path, or `none registered` when no spec exists."""
-    specs = [p for p in inherited(d, "locked").glob("*.json") if p.is_file()]
+    specs = [p for p in run_files(inherited(d, "locked"), "*.json") if p.is_file()]
     if not specs:
         return "none registered"
     _, text = _capture_stdout(cmd_locked, args)
@@ -5860,7 +5866,7 @@ def cmd_review_brief(args) -> int:
         raise LoopError("--base is needed: this slug has no executor loop")
     head = resolve_head(d, args.head)
     name = f"{base[:12]}..{head[:12]}"
-    past = {path.name for path in (d / "review").glob("*.findings.md")
+    past = {path.name for path in run_files(d / "review", "*.findings.md")
             if ".security." not in path.name} if (d / "review").is_dir() else set()
     past.discard(f"{name}.findings.md")
     if len(past) >= 3 and not args.extra:
@@ -5934,7 +5940,7 @@ def parsed_reviews(d: Path) -> list[tuple[Path, dict]]:
     """Every first finder's findings file in the run's review folder, parsed, oldest name first."""
     parsed = []
     if (d / "review").is_dir():
-        for p in sorted((d / "review").glob("*.findings.md")):
+        for p in run_files(d / "review", "*.findings.md"):
             if not p.name.endswith(".security.findings.md"):
                 parsed.append((p, review_findings(p.read_text())))
     return parsed
