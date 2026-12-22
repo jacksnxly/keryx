@@ -16,6 +16,12 @@ KERYX = Path(__file__).resolve().parents[1] / "scripts" / "keryx.py"
 KINDS = {"heavy": {"places": 2, "nice": 5}, "dbread": {}, "prod-*": {}}
 
 
+def default_signals():
+    """A suite started in the background of a shell script ignores SIGINT, and `turn` keeps what is ignored."""
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, signal.SIG_DFL)
+
+
 class TurnExtra(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -36,7 +42,7 @@ class TurnExtra(unittest.TestCase):
         proc = subprocess.Popen(
             [sys.executable, str(KERYX), "turn", *argv], env=self.env, text=True, cwd=self.tmp,
             stdin=subprocess.DEVNULL if stdin is None else stdin,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=default_signals,
         )
         self.addCleanup(lambda: self.stop(proc))
         return proc
@@ -116,8 +122,7 @@ class TurnExtra(unittest.TestCase):
         self.hold("dbread")
         ran = self.tmp / "ran"
         proc = self.start("dbread", "--wait", "30", "--", "touch", str(ran))
-        time.sleep(0.4)
-        self.assertIsNone(proc.poll())
+        self.assertIn("waiting", proc.stderr.readline())  # from here on it handles signals itself
         proc.send_signal(signal.SIGTERM)
         proc.communicate(timeout=5)
         self.assertEqual(proc.returncode, 143)
