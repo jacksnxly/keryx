@@ -5899,12 +5899,16 @@ def _wait_cli(d: Path, args) -> int:
     elif timed_out:
         code = -15
     events_all = read_events(events_path)
-    if lingered:  # it finished; only its exit was missing
+    # Killed with its whole process group (out of memory, a reboot), a round leaves no exit code: it has ended.
+    died = code is None and not (lingered or is_stalled or stopped_own_sandbox or exit_file.exists())
+    if lingered or (died and result_at is not None):  # it finished; only its exit was missing
         last = next((e for e in reversed(events_all) if e.get("type") in result_types), {})
         code = (0 if last.get("type") != "turn.failed" and not last.get("is_error") else 1) if codex \
             else (0 if not last.get("is_error") else 1)
     outcome = (vibe_outcome(events_all, code, _read_vibe_export(r)) if vibe
                else codex_outcome(events_all, code) if codex else cli_outcome(events_all, code))
+    if died and outcome["status"] == "RUNNING":
+        outcome["status"] = "ERROR"
     if timed_out:
         outcome["status"] = "CANCELLED"
     if is_stalled:
@@ -5938,7 +5942,7 @@ def _wait_cli(d: Path, args) -> int:
     if stderr:
         print("stderr: " + stderr[-800:])
     why = (f"{stop_reason}; stopped with everything it started (processes.txt)" if stop_reason
-           else "the CLI process ended")
+           else "the CLI process was killed and left no exit code" if died else "the CLI process ended")
     append_log(d, "dispatch", f"run {r.name}: ended", why, f"exit {outcome['exit']}, {r / 'result.md'}",
                f"{outcome['status']} in {outcome['durationMs']} ms")
     print(f"run {r.name} {outcome['status']} (exit {outcome['exit']}); result saved to {r / 'result.md'}")
