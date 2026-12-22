@@ -358,6 +358,13 @@ def _lock_holder(path: Path) -> tuple[int, bytes] | None:
         return None
 
 
+def _held_since(mark: bytes) -> float | None:
+    try:
+        return float(mark.split()[1])
+    except (IndexError, ValueError):
+        return None
+
+
 @contextlib.contextmanager
 def queue_lock(directory: Path, kind: str, until: float) -> Iterator[Callable[[], bool]]:
     """One process at a time looks at a kind's queue. Held for a moment only, never while waiting.
@@ -380,7 +387,8 @@ def queue_lock(directory: Path, kind: str, until: float) -> Iterator[Callable[[]
         holder = _lock_holder(path)
         if holder != seen:
             seen, since = holder, now
-        elif holder is not None and now - since > STUCK:
+        stamp = _held_since(holder[1]) if holder is not None else None  # so a short wait need not see all of STUCK
+        if holder is not None and now - (since if stamp is None else min(since, stamp)) > STUCK:
             with contextlib.suppress(OSError):
                 path.unlink()
         time.sleep(0.01)
@@ -389,6 +397,8 @@ def queue_lock(directory: Path, kind: str, until: float) -> Iterator[Callable[[]
             os.pwrite(fd, f"{os.getpid():>10} {time.monotonic():>20.6f}\n".encode(), 0)
         yield lambda: _still_there(fd, path)
     finally:
+        with contextlib.suppress(OSError):
+            os.ftruncate(fd, 0)
         release(fd)
 
 
@@ -478,7 +488,7 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str 
     started = time.monotonic()
     deadline = started + req.wait
     one_per_label = (spec.min_free_mb is not None or spec.max_mem_mb is not None) and label is not None
-    facts = {"label": label, "since": _clock(), "pid": os.getpid(), "program": Path(req.cmd[0]).name or req.cmd[0],
+    facts = {"label": label, "since": _clock(), "pid": os.getpid(), "program": _program(req.cmd),
              "first": req.first}
     ticket: Ticket | None = None
     reason = "place"
@@ -536,7 +546,13 @@ def _clock() -> str:
 
 
 def _one_line(label: str | None) -> str | None:
-    return (label or "").replace("\r", " ").replace("\n", " ").strip() or None
+    """Fit for a line of status: no line break, and nothing that UTF-8 cannot hold."""
+    text = (label or "").encode("utf-8", "replace").decode("utf-8")
+    return text.replace("\r", " ").replace("\n", " ").strip() or None
+
+
+def _program(cmd: tuple[str, ...]) -> str:
+    return _one_line(Path(cmd[0]).name or cmd[0]) or "?"
 
 
 def session_label() -> str | None:
@@ -581,7 +597,7 @@ def start_command(cmd: tuple[str, ...], nice: int | None, info: Path, label: str
     the command starts. The holder line is written before exec, so a waiter
     that sees the command has started can already read who holds the place.
     """
-    program = Path(cmd[0]).name or cmd[0]
+    program = _program(cmd)
     prefix = f"{label} since {_clock()} pid ".encode()
     suffix = f" ({program})\n".encode()
     info_path = os.fsencode(info)

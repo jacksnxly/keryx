@@ -290,6 +290,25 @@ class Queue(unittest.TestCase):
         self.addCleanup(self.places.chmod, 0o700)
         self.assertEqual(self.turn("one", "--wait", "0", "--", "true")[0], 0)
 
+    def test_a_short_wait_takes_over_a_lock_that_was_stuck_before_it_came(self):
+        self.addCleanup(self.lock("one.queue"))
+        path = self.places / "one.queue"
+        path.write_text(f"{4242:>10} {time.monotonic() - 2:>20.6f}\n")
+        self.assertEqual(self.turn("one", "--wait", "0", "--", "true")[0], 75)
+        path.write_text(f"{4242:>10} {time.monotonic() - 30:>20.6f}\n")
+        self.assertEqual(self.turn("one", "--wait", "0", "--", "true")[0], 0)
+        self.assertEqual(path.read_text(), "")  # let go: nobody's time is left to be taken for the next one's
+
+    def test_a_label_in_another_encoding_breaks_neither_status_nor_the_command(self):
+        _, up = self.hold("one", "holder")
+        waiter = self.start("one", "--as", b"caf\xe9", "--", "true")
+        self.assertIn("waiting", waiter.stderr.readline())
+        code, out, err = self.turn("status")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("waiting one 1: caf? since", out)
+        up.unlink()
+        self.assertEqual(waiter.wait(timeout=20), 0)
+
     def test_a_frozen_waiter_still_counts_for_its_label(self):
         for label in ("lane", "lane-b"):
             self.hold("heavy", label)
