@@ -4989,6 +4989,11 @@ def cmd_setup(args) -> int:
             os.replace(path, kept)
             print(f"keryx: {path} {broken}; kept it as {kept} and started a new one", file=sys.stderr)
         save_json(path, data)
+        # The owner's word on a plan replaces what its last day recorded; a usage limit stays on record.
+        recorded = _recorded_plan_ends(environ, dt.datetime.now(dt.timezone.utc)) if end_args else {}
+        for text in end_args:
+            if text.split("=", 1)[0].strip() in recorded:
+                clear_limit(environ, text.split("=", 1)[0].strip())
         print(path)
     if args.detect:
         _detect_executors()
@@ -5257,8 +5262,7 @@ def cmd_executors(args) -> int:
                 print(f"{name}: its usage limit on record lifted early (its meter shows room); back on the ladder",
                       file=sys.stderr)
     if args.after:
-        # A name outside the ladder starts at the first runner that is not left out. Resolving it
-        # first would refuse a rung this machine does not have, which is the usual reason to ask.
+        _resolve_runner(args.after, environ)  # a typo'd rung is an error, not the ladder's first rung
         print(_executor_after(ladder, args.after, environ, at))
         return 0
     if config.get("budget") and getattr(args, "mode", None):

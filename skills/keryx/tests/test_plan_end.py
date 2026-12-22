@@ -54,7 +54,7 @@ class PlanEnd(unittest.TestCase):
         code, out, err = cli(self.repo, ["executors"], env)
         self.assertEqual((code, out.split()), (0, ["subagent"]))
         self.assertIn("cli: plan ended 2026-01-01T00:00:00Z", err)
-        self.assertEqual(cli(self.repo, ["executors", "--after", "codex-x"], env)[1].split()[0], "subagent")
+        self.assertEqual(cli(self.repo, ["executors", "--after", "glm"], env)[1].split()[0], "subagent")
         code, out, err = cli(self.repo, ["create", "--slug", "s", "--runner", "cli", "--ref", self.head,
                                          "--prompt-file", brief(self.tmp)], env)
         self.assertEqual(code, 1)

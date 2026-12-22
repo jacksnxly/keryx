@@ -7,6 +7,7 @@ import json
 import os
 import stat
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -260,6 +261,32 @@ class LaneEndsExtra(unittest.TestCase):
 def keryx_limited(env, at):
     import keryx
     return keryx.limited_runners(env, at)
+
+
+class ARenewedPlanComesBack(unittest.TestCase):
+    def test_a_new_end_or_none_lifts_the_record_of_the_last_day(self):
+        for spec in ("cli=none", "cli=2098-01-01"):
+            with self.subTest(spec=spec), tempfile.TemporaryDirectory() as tmp:
+                repo = _two_commit_repo(tmp)[0]
+                env = machine(tmp, executors=["cli", "subagent"], ends={"cli": "2026-01-01T00:00:00Z"})
+                limits = Path(env["KERYX_CONFIG"]).with_name("limits.json")
+                limits.write_text(json.dumps({
+                    "cli": {"kind": "plan ended", "until": "2099-12-31T00:00:00Z", "recordedAt": "2026-01-01T00:00:00Z"},
+                    "subagent": {"kind": "weekly", "until": "2099-12-31T00:00:00Z",
+                                 "recordedAt": "2026-01-01T00:00:00Z"}}))
+                self.assertEqual(cli(repo, ["setup", "--ends", spec], env)[0], 0)
+                self.assertEqual(cli(repo, ["executors"], env)[1].split(), ["cli"])
+                self.assertEqual(list(json.loads(limits.read_text())), ["subagent"])
+
+    def test_a_usage_limit_is_not_lifted_by_a_new_end(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _two_commit_repo(tmp)[0]
+            env = machine(tmp, executors=["cli", "subagent"])
+            limits = Path(env["KERYX_CONFIG"]).with_name("limits.json")
+            limits.write_text(json.dumps({"cli": {"kind": "monthly", "until": "2099-12-31T00:00:00Z",
+                                                  "recordedAt": "2026-01-01T00:00:00Z"}}))
+            self.assertEqual(cli(repo, ["setup", "--ends", "cli=2098-01-01"], env)[0], 0)
+            self.assertEqual(cli(repo, ["executors"], env)[1].split(), ["subagent"])
 
 
 if __name__ == "__main__":
