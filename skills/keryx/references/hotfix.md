@@ -24,7 +24,8 @@ The session's own model does the work: no plan file, no executor round. *(owner;
 3. **The fastest safe action first.** If a revert, a feature flag, a config change or a rollback stops the harm
    before any new code, that is the hotfix. *(borrowed)*
 4. **Otherwise the smallest change**, with a regression test that fails first and passes after, and the tests of the
-   area it touches. *(owner)*
+   area it touches. Where builds and releases take turns, `keryx.py turn KIND --first -- …` goes before all that waits.
+   *(owner)*
 5. **One fast fresh review**: `keryx.py review-brief --slug <slug> --hotfix --base <the commit before the fix>
    --head <the fix>` — a hotfix has no executor run, so both commits are named (add `--risk` for auth, money or
    privacy). The reviewer reads the diff only and reports P0 and P1; dispatch it before CI starts, so it adds no wait.

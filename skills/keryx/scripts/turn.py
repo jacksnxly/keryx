@@ -4,17 +4,21 @@
 Sessions on one machine take turns for builds, database reads and releases.
 The place is a file lock on this process, so it is free again when this process
 ends, also after a crash. The command does not hold that lock.
+
+Who waits has a ticket, KIND.N.wait, locked by the waiting process as long as it lives and rewritten at every look, so
+a waiter that died or was stopped holds nobody up. The lowest number goes first, `--first` before all others. Looking,
+taking a place and taking a ticket happen under KIND.queue, one process at a time.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import errno
 import fcntl
 import json
 import os
 from pathlib import Path
-import random
 import re
 import shutil
 import signal
@@ -22,13 +26,18 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import Iterator
 import warnings
 
 
-USAGE = "keryx: usage: keryx.py turn KIND [--wait SECONDS] [--as LABEL] -- COMMAND"
+USAGE = "keryx: usage: keryx.py turn KIND [--first] [--wait SECONDS] [--as LABEL] -- COMMAND"
 _KIND = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\*")
 _LOCK_NAME = re.compile(r"(?P<kind>[A-Za-z0-9][A-Za-z0-9._-]*)\.(?P<n>[1-9][0-9]*)\.lock")
+_TICKET = re.compile(r"(?P<kind>[A-Za-z0-9][A-Za-z0-9._-]*)\.(?P<n>[1-9][0-9]*)\.wait")
+SILENT = 60  # seconds without a look after which a waiter no longer holds up the ones behind it
+NO_LABEL = "unknown"
+WHY = {"place": "no place", "memory": "too little free memory"}
 _BUSY = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
 _OPEN_FLAGS = os.O_CLOEXEC if hasattr(os, "O_CLOEXEC") else 0
 _OPEN_FLAGS |= os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0
@@ -46,6 +55,15 @@ class SettingsError(Exception):
 class PlaceDenied(Exception):
     def __init__(self, memory: bool):
         self.memory = memory
+
+
+class QueueBusy(Exception):
+    """Somebody kept the queue's own lock for too long."""
+
+
+class AlreadyWaiting(Exception):
+    def __init__(self, waiter: Waiter):
+        self.waiter = waiter
 
 
 class CommandFailed(Exception):
@@ -70,18 +88,38 @@ class Turns:
 
 
 class Request:
-    def __init__(self, status: bool, kind: str, wait: int, label: str | None, cmd: tuple[str, ...]):
+    def __init__(self, status: bool, kind: str, wait: int, label: str | None, cmd: tuple[str, ...], first: bool = False):
         self.status = status
         self.kind = kind
         self.wait = wait
         self.label = label
         self.cmd = cmd
+        self.first = first
+
+
+class Waiter:
+    """One ticket, as read from its file."""
+
+    def __init__(self, number: int, data: dict[str, object]):
+        self.number = number
+        self.first = data.get("first") is True
+        self.label = str(data.get("label", NO_LABEL))
+        self.since = str(data.get("since", "?"))
+        self.pid = str(data.get("pid", "?"))
+        self.program = str(data.get("program", "?"))
+        self.reason = str(data.get("reason", ""))
+        beat = data.get("beat")
+        self.answers = (isinstance(beat, (int, float)) and not isinstance(beat, bool)
+                        and time.monotonic() - beat <= SILENT)
+
+    def order(self) -> tuple[bool, float]:
+        return not self.first, self.number
 
 
 def parse_args(argv: list[str]) -> Request:
     """Options before the first `--` are ours; everything after it is the command."""
     if argv in (["-h"], ["--help"]):
-        print("keryx.py turn KIND [--wait SECONDS] [--as LABEL] -- COMMAND")
+        print("keryx.py turn KIND [--first] [--wait SECONDS] [--as LABEL] -- COMMAND")
         print("keryx.py turn status")
         raise SystemExit(0)
     if argv == ["status"]:
@@ -91,6 +129,7 @@ def parse_args(argv: list[str]) -> Request:
     kind = None
     wait = 3600
     label = None
+    first = False
     index = 0
     while index < len(argv):
         arg = argv[index]
@@ -100,7 +139,11 @@ def parse_args(argv: list[str]) -> Request:
                 raise UseError(USAGE)
             if not _KIND.fullmatch(kind):
                 raise UseError(f"keryx: {kind!r} is not a kind")
-            return Request(False, kind, wait, label, cmd)
+            return Request(False, kind, wait, label, cmd, first)
+        if arg == "--first":
+            first = True
+            index += 1
+            continue
         if arg == "--wait":
             if index + 1 >= len(argv) or not re.fullmatch(r"[0-9]+", argv[index + 1]):
                 raise UseError("keryx: --wait needs a whole number of seconds")
@@ -298,43 +341,141 @@ def take_place(directory: Path, kind: str, places: int) -> tuple[int, int] | Non
     return None
 
 
-def poll_interval(elapsed: float) -> float:
-    """A short wait should notice a free place quickly; later polls spread out."""
-    if elapsed < 5:
-        return 0.2
-    return random.uniform(2, 4)
-
-
-def wait_place(directory: Path, kind: str, spec: Kind, wait: float) -> tuple[int, int]:
-    started = time.monotonic()
-    deadline = started + wait
-    announced = memory = False
+@contextlib.contextmanager
+def queue_lock(directory: Path, kind: str, until: float) -> Iterator[None]:
+    """One process at a time looks at a kind's queue. Held for a moment only, never while waiting."""
     while True:
-        if announced and time.monotonic() > deadline + 1:  # woke far too late: the wait is over, free place or not
-            raise PlaceDenied(memory)
-        if memory_ok(spec.min_free_mb):
-            got = take_place(directory, kind, spec.places)
-            reason = None if got is not None else "place"
-        else:
-            got = None
-            reason = "memory"
-        memory = reason == "memory"
-        if got is not None:
-            return got
-        now = time.monotonic()
-        if now >= deadline:
-            raise PlaceDenied(reason == "memory")
-        if not announced:
-            print(f"keryx: waiting for {'free memory' if reason == 'memory' else f'a {kind} place'}",
-                  file=sys.stderr, flush=True)
-            announced = True
-        time.sleep(min(poll_interval(now - started), deadline - now))
+        fd = try_lock(directory / f"{kind}.queue")
+        if fd is not None:
+            break
+        if time.monotonic() >= until:
+            raise QueueBusy
+        time.sleep(0.01)
+    try:
+        yield
+    finally:
+        release(fd)
+
+
+def ticket_numbers(directory: Path, kind: str) -> list[int]:
+    found = [_TICKET.fullmatch(name) for name in os.listdir(directory)]
+    return sorted(int(m.group("n")) for m in found if m is not None and m.group("kind") == kind)
+
+
+def read_queue(directory: Path, kind: str, sweep: bool) -> list[Waiter]:
+    """Everybody alive who waits for `kind`, next one first. `sweep` removes the tickets of the dead."""
+    waiters = []
+    for number in ticket_numbers(directory, kind):
+        path = directory / f"{kind}.{number}.wait"
+        if not lock_is_held(path):
+            if sweep:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        waiters.append(Waiter(number, data if isinstance(data, dict) else {}))
+    return sorted(waiters, key=Waiter.order)
+
+
+class Ticket:
+    """This process's own turn in the queue. Made and rewritten under the queue lock."""
+
+    def __init__(self, directory: Path, kind: str, facts: dict[str, object]):
+        self.number = max(ticket_numbers(directory, kind), default=0) + 1
+        self.path = directory / f"{kind}.{self.number}.wait"
+        self.facts = facts
+        try:
+            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _OPEN_FLAGS, 0o600)
+            fcntl.flock(self.fd, fcntl.LOCK_EX)
+        except OSError as exc:
+            raise SettingsError(f"turns: cannot write {self.path} ({exc})") from None
+
+    def write(self, reason: str) -> None:
+        text = json.dumps({**self.facts, "reason": reason, "beat": round(time.monotonic(), 1)}) + "\n"
+        try:
+            os.ftruncate(self.fd, os.pwrite(self.fd, text.encode(), 0))
+        except OSError as exc:
+            raise SettingsError(f"turns: cannot write {self.path} ({exc})") from None
+
+    def drop(self) -> None:
+        self.path.unlink(missing_ok=True)
+        release(self.fd)
+
+
+def try_place(directory: Path, kind: str, spec: Kind, ahead: int) -> tuple[tuple[int, int] | None, str]:
+    """A place, or what is missing. With somebody ahead there is none, but the reason is still the real one."""
+    got = take_place(directory, kind, spec.places)
+    if got is None:
+        return None, "place"
+    enough = memory_ok(spec.min_free_mb)
+    if enough and not ahead:
+        return got, ""
+    release(got[0])
+    return None, "place" if enough else "memory"
+
+
+def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str) -> tuple[int, int]:
+    started = time.monotonic()
+    deadline = started + req.wait
+    one_per_label = (spec.min_free_mb is not None or spec.max_mem_mb is not None) and label != NO_LABEL
+    facts = {"label": label, "since": _clock(), "pid": os.getpid(), "program": Path(req.cmd[0]).name or req.cmd[0],
+             "first": req.first}
+    ticket: Ticket | None = None
+    reason = "place"
+    announced = False
+    try:
+        while True:
+            if ticket is not None and time.monotonic() > deadline + 1:  # woke far too late: the wait is over, free place or not
+                raise PlaceDenied(reason == "memory")
+            try:
+                with queue_lock(directory, kind, max(deadline, time.monotonic() + 5)):
+                    queue = [w for w in read_queue(directory, kind, sweep=True)
+                             if w.answers and (ticket is None or w.number != ticket.number)]
+                    mine = (not req.first, ticket.number if ticket is not None else float("inf"))
+                    ahead = sum(w.order() < mine for w in queue)
+                    got, reason = try_place(directory, kind, spec, ahead)
+                    if got is not None:
+                        if ticket is not None:  # inside the lock: nobody sees this command wait and run
+                            ticket.drop()
+                            ticket = None
+                        return got
+                    if ticket is None and one_per_label:
+                        for waiter in queue:
+                            if waiter.label == label:
+                                raise AlreadyWaiting(waiter)
+                    now = time.monotonic()
+                    if now >= deadline:
+                        raise PlaceDenied(reason == "memory")
+                    if ticket is None:
+                        ticket = Ticket(directory, kind, facts)
+                    ticket.write(reason)
+            except QueueBusy:
+                raise PlaceDenied(False) from None
+            if not announced:  # outside the lock: a caller that does not read this must not hold up the others
+                said = "free memory" if reason == "memory" else f"a {kind} place"
+                print(f"keryx: waiting for {said}{f', {ahead} ahead' if ahead else ''}", file=sys.stderr, flush=True)
+                announced = True
+            time.sleep(min(0.2 if now - started < 5 else 0.5, max(0.0, deadline - now)))
+    finally:
+        if ticket is not None:
+            ticket.drop()
+
+
+def _clock() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%SZ")
+
+
+def _one_line(label: str) -> str:
+    return label.replace("\r", " ").replace("\n", " ").strip() or NO_LABEL
 
 
 def session_label() -> str:
     """The tmux window when this shell is inside tmux; otherwise the holder is unknown."""
     if not os.environ.get("TMUX"):
-        return "unknown"
+        return NO_LABEL
     # Without a pane tmux answers for the window somebody is looking at, which is another session's.
     pane = os.environ.get("TMUX_PANE")
     target = ["-t", pane] if pane else []
@@ -345,10 +486,10 @@ def session_label() -> str:
             text=True, timeout=2, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return "unknown"
+        return NO_LABEL
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or len(lines) != 1 or not lines[0].strip():
-        return "unknown"
+        return NO_LABEL
     return lines[0].strip()
 
 
@@ -373,10 +514,8 @@ def start_command(cmd: tuple[str, ...], nice: int | None, info: Path, label: str
     the command starts. The holder line is written before exec, so a waiter
     that sees the command has started can already read who holds the place.
     """
-    safe = label.replace("\r", " ").replace("\n", " ").strip() or "unknown"
     program = Path(cmd[0]).name or cmd[0]
-    stamp = dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%SZ")
-    prefix = f"{safe} since {stamp} pid ".encode()
+    prefix = f"{label} since {_clock()} pid ".encode()
     suffix = f" ({program})\n".encode()
     info_path = os.fsencode(info)
     # A command that does not exist stays outside the box, so it fails with its own message and code.
@@ -436,6 +575,7 @@ def lock_is_held(path: Path) -> bool:
 
 
 def status_report(directory: Path) -> str:
+    """Who holds a place, then who waits, next one first."""
     rows: list[tuple[str, int, str]] = []
     try:
         names = list(directory.iterdir())
@@ -454,10 +594,20 @@ def status_report(directory: Path) -> str:
             lines = []
         body = lines[0] if lines and lines[0].strip() else "unknown"
         rows.append((kind, number, f"{kind}.{number}: {body}"))
-    if not rows:
-        return "all free\n"
     rows.sort(key=lambda item: (item[0], item[1]))
-    return "\n".join(item[2] for item in rows) + "\n"
+    lines = [item[2] for item in rows]
+    tickets = [_TICKET.fullmatch(path.name) for path in names]
+    for kind in sorted({m.group("kind") for m in tickets if m is not None}):
+        try:
+            with queue_lock(directory, kind, time.monotonic() + 2):
+                queue = read_queue(directory, kind, sweep=False)
+        except QueueBusy:
+            queue = read_queue(directory, kind, sweep=False)
+        for place, w in enumerate(queue, 1):
+            why = WHY.get(w.reason, "no place") if w.answers else "not answering, skipped"
+            lines.append(f"waiting {kind} {place}: {w.label} since {w.since} pid {w.pid} ({w.program})"
+                         f"{', --first' if w.first else ''}: {why}")
+    return "\n".join(lines or ["all free"]) + "\n"
 
 
 def _finish(code: int) -> int:
@@ -492,15 +642,20 @@ def run(directory: Path, kind: str, spec: Kind, req: Request) -> int:
     fd: int | None = None
     info: Path | None = None
     try:
+        label = _one_line(req.label if req.label is not None else session_label())
         try:
-            fd, place = wait_place(directory, kind, spec, req.wait)
+            fd, place = wait_place(directory, kind, spec, req, label)
+        except AlreadyWaiting as twin:
+            w = twin.waiter
+            print(f"keryx: {label} already waits for {kind} since {w.since} (pid {w.pid}); nothing ran"
+                  f"{'; stop that one to go first' if req.first and not w.first else ''}", file=sys.stderr)
+            return 75
         except PlaceDenied as denied:
             if denied.memory:
                 print("keryx: no place in time: not enough free memory; nothing ran", file=sys.stderr)
             else:
                 print("keryx: no place in time; nothing ran", file=sys.stderr)
             return 75
-        label = req.label if req.label is not None else session_label()
         info = directory / f"{kind}.{place}.info"
         launch["on"] = True
         proc = start_command(req.cmd, spec.nice, info, label, spec.max_mem_mb)

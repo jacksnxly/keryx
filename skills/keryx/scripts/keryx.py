@@ -56,8 +56,9 @@ Usage (run from inside the target repository):
                     CANCELLED. A round whose mode is QA does not count against first-pass. Read-only.
                     --repo reads PATH/.keryx/runs and needs no git checkout; repeated, the counts add up.)
   keryx.py spend     [--root DIR]... [--since ISO] [--until ISO] [--json]
-  keryx.py turn      KIND [--wait SECONDS] [--as LABEL] -- COMMAND...
-                     (one shared place for KIND, then run COMMAND; `turn status` lists holders)
+  keryx.py turn      KIND [--first] [--wait SECONDS] [--as LABEL] -- COMMAND...
+                     (one shared place for KIND, first come first served, then run COMMAND; --first is for a
+                     production fix; `turn status` lists who holds a place and who waits)
   keryx.py mark --slug S --status STATUS [--no-check]   (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
   keryx.py models    [--runner cli|cloud|glm]
   keryx.py create    --slug S --prompt-file F [--runner cli|cloud|glm|subagent|<provider>] [--model ID] [--ref REF]
