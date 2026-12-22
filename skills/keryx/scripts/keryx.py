@@ -445,18 +445,21 @@ def append_log(d: Path, phase: str, decision: str, why: str, evidence: str, resu
 
 
 def append_log_rows(d: Path, rows: list[tuple[str, str, str, str, str]]) -> None:
-    """Append rows in one write, all of them or none: what a full disk cut short is taken back."""
+    """Append rows in one write, all of them or none: what a full disk cut short is taken back. The log is locked
+    meanwhile, so that never takes back another session's row."""
     d.mkdir(parents=True, exist_ok=True)
     text = "".join("\t".join(tsv_cell(c) for c in (now(), *row)) + "\n" for row in rows)
     with (d / "decisions.tsv").open("ab", buffering=0) as fh:
+        with contextlib.suppress(ImportError):  # Unix only; the lock goes when the file closes
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         start = os.fstat(fh.fileno()).st_size
         if start == 0:
             text = "ts\tphase\tdecision\twhy\tevidence\tresult\n" + text
         data = text.encode()
         written = fh.write(data)
         if written != len(data):
-            if os.fstat(fh.fileno()).st_size == start + written:  # nobody else's row came after ours
-                os.ftruncate(fh.fileno(), start)
+            os.ftruncate(fh.fileno(), start)
             raise LoopError(f"could not write {d / 'decisions.tsv'}: the disk is full; nothing was logged")
 
 
@@ -1989,8 +1992,9 @@ def report_usage_limit(d: Path, r: Path, limit: dict) -> None:
     else:
         when = "reset time unknown"
     print(f"USAGE_LIMIT  {limit['kind']} limit; {when}")
-    if runner in _plan_ended_map(environ, dt.datetime.now(dt.timezone.utc)):
-        print(f"      {runner}'s plan has ended, so the reset does not bring it back: go to the next rung")
+    ended = _plan_ended_map(environ, dt.datetime.now(dt.timezone.utc)).get(runner)
+    if ended:
+        print(f"      {runner}: plan ended {ended}; the reset does not bring it back, go to the next rung")
     else:
         print("      reset within ~45 min: wait, then followup on this slug (or create on it again if followup finds "
               "no session); later: the next rung (keryx.py executors --after RUNNER; inline means you)")
@@ -2809,9 +2813,8 @@ def _followup_starts(grant: str, result: str) -> bool:
 
 
 _FROM_SPEC = re.compile(r"([a-z0-9][a-z0-9-]{0,60}):([1-9]\d*)")
-# An intake names a follow-up as `SLUG row N`, `SLUG:N` or `SLUG#N`, with the repository in front when it was copied
-# from the inbox. Part of a longer name, a path or a URL is not a reference.
-_INTAKE_REF = re.compile(r"(?<![\w./:#@-])(?:([\w.-]+)/)?([a-z0-9][a-z0-9-]{0,60})(?: row |:|#)([1-9]\d*)(?![\w-]|\.\d)")
+# An intake names a follow-up as `SLUG row N`, `SLUG:N` or `SLUG#N`. Part of a longer name, a path or a URL is not one.
+_INTAKE_REF = re.compile(r"(?<![\w./:#@=-])([a-z0-9][a-z0-9-]{0,60})(?: row |:|#)([1-9]\d*)(?![\w-]|\.\d)")
 _TEXT_DATE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 _WORD = re.compile(r"[a-z0-9]{2,}")
 # Weighted overlap. In a repository with 614 open rows the reworded repeats scored 0.26 to 0.71, and below 0.25
@@ -2820,9 +2823,14 @@ ALIKE_MIN = 0.25
 DEFAULT_FOLLOWUP_DAYS = 14
 
 
-def _followups_lock() -> "_locked_file":
-    """Held from the check that a follow-up is open until it is closed, so two sessions cannot both take it."""
-    return _locked_file(state_root().parent / "followups")
+def _followups_lock() -> contextlib.AbstractContextManager:
+    """Held from the check that a follow-up is open until it is closed, so two sessions cannot both take it.
+    Without any run there is nothing to take, and nothing is created."""
+    runs = state_root()
+    if not runs.is_dir():
+        return contextlib.nullcontext()
+    ensure_ignored(runs.parent)
+    return _locked_file(runs.parent / "followups")
 
 
 def _named_open_followups(specs: list[str]) -> list[tuple[str, int]]:
@@ -2854,18 +2862,20 @@ def _close_followup(slug: str, row: int, how: str) -> bool:
     return True
 
 
+def _followups_named_in(text: str) -> list[tuple[str, int]]:
+    """The follow-ups of this repository a text names, each once, with the repository in front (as the inbox prints
+    them) or without."""
+    text = re.sub(r"\S+://\S+", " ", text)
+    text = re.sub(rf"(?<![\w./:#@=-]){re.escape(main_worktree().name)}/", "", text)
+    return list(dict.fromkeys((m.group(1), int(m.group(2))) for m in _INTAKE_REF.finditer(text)))
+
+
 def _close_intake_followups(slug: str, rows: list[tuple[int, list[str]]]) -> None:
     """When a run has finished, close the open follow-ups its intake rows name: in the task, the why or the evidence
     (in the field logs half of them stand in the last two). Any other phase names nothing. An executor closes none."""
     if os.environ.get("KERYX_EXECUTOR") == "1":
         return
-    repository = main_worktree().name
-    named = {}  # in the order they are named, each once
-    for _, cells in rows:
-        if cells[1] == "intake":
-            for match in _INTAKE_REF.finditer("\n".join(cells[2:5])):
-                if match.group(1) in (None, repository):
-                    named[(match.group(2), int(match.group(3)))] = True
+    named = _followups_named_in("\n".join("\n".join(cells[2:5]) for _, cells in rows if cells[1] == "intake"))
     if named:
         with _followups_lock():
             for source, row in named:
@@ -3359,8 +3369,8 @@ def _on_plans_last_day(environ: dict, runner: str, at: dt.datetime) -> bool:
 
 
 def _retire_ended_plan(environ: dict, runner: str, at: dt.datetime) -> None:
-    """On the plan's last day a round that just ended ERROR retires the runner now, whatever its text said.
-    Never raises: the round has already ended."""
+    """A round that ended ERROR at `at`, on the plan's last day, retires the runner now, whatever its text said.
+    `at` is when the round failed, not when somebody read it. Never raises: the round has already ended."""
     if not _on_plans_last_day(environ, runner, at):
         return
     try:
@@ -5946,13 +5956,15 @@ def _wait_cli(d: Path, args) -> int:
         code = (0 if last.get("type") != "turn.failed" and not last.get("is_error") else 1) if codex \
             else (0 if not last.get("is_error") else 1)
     # A round `cancel` or an earlier wait stopped stays stopped, unless it had finished after all.
-    stopped = json.loads((r / "run.json").read_text()).get("status")
+    stopped = json.loads((r / "run.json").read_text())
     outcome = (vibe_outcome(events_all, code, _read_vibe_export(r)) if vibe
                else codex_outcome(events_all, code) if codex else cli_outcome(events_all, code))
     if died and outcome["status"] == "RUNNING":
         outcome["status"] = "ERROR"
-    if stopped in ("CANCELLED", "STALLED") and outcome["status"] != "FINISHED":
-        outcome["status"] = stopped
+    if stopped.get("stopRequested"):
+        stopped["status"] = "CANCELLED"
+    if stopped.get("status") in ("CANCELLED", "STALLED") and outcome["status"] != "FINISHED":
+        outcome["status"] = stopped["status"]
     if timed_out:
         outcome["status"] = "CANCELLED"
     if is_stalled:
@@ -6009,7 +6021,24 @@ def _wait_cli(d: Path, args) -> int:
     return 0 if outcome["status"] == "FINISHED" else (3 if timed_out else 2)
 
 
-def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.datetime) -> None:
+def _round_ended_at(r: Path) -> dt.datetime:
+    """When a local round ended: its exit code's time, or the last event of one that was killed without."""
+    for name in ("exit.code", "events.ndjson"):
+        with contextlib.suppress(OSError):
+            return dt.datetime.fromtimestamp((r / name).stat().st_mtime, dt.timezone.utc)
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _cloud_ended_at(run: dict) -> dt.datetime:
+    """When a cloud run ended: the API gives its creation and its wall-clock duration. Now when it gives neither."""
+    try:
+        made = dt.datetime.fromisoformat(run["createdAt"].replace("Z", "+00:00"))
+        return _as_utc(made + dt.timedelta(milliseconds=run["durationMs"]))
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        return dt.datetime.now(dt.timezone.utc)
+
+
+def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.datetime, first: str = "") -> None:
     """The next command after an ERROR. Nothing when that rung is the coordinator."""
     try:
         nxt = _executor_after(ordered_ladder(load_config(environ), at), runner, environ, at)
@@ -6021,7 +6050,7 @@ def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.date
         slug = load_agent(d).get("slug") or d.name
     except (OSError, ValueError):
         slug = d.name
-    print(f"next      keryx.py create --slug {slug} --runner {nxt} --prompt-file {shlex.quote(str(r / 'prompt.md'))}")
+    print(f"next      {first}keryx.py create --slug {slug} --runner {nxt} --prompt-file {shlex.quote(str(r / 'prompt.md'))}")
 
 
 def _wait_local(d: Path, args) -> int:
@@ -6037,8 +6066,8 @@ def _wait_local(d: Path, args) -> int:
         at = dt.datetime.now(dt.timezone.utc)
         runner = str(run.get("runner") or load_agent(d).get("runner") or "")
         failed_now = was_running and run.get("status") == "ERROR"
-        if failed_now:  # reading an old failure again says nothing about the plan today
-            _retire_ended_plan(environ, runner, at)
+        if run.get("status") == "ERROR":
+            _retire_ended_plan(environ, runner, _round_ended_at(r))
         if not (failed_now and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0
                 and runner not in _plan_ended_map(environ, at)):
             if isinstance(limit, dict):
@@ -6074,7 +6103,6 @@ def cmd_wait(args) -> int:
     r = current_round(d)
     run = json.loads((r / "run.json").read_text())
     run_id, agent_id = run["id"], agent["agentId"]
-    was_running = run.get("status") not in TERMINAL_RUN_STATES
     deadline = time.monotonic() + args.timeout
     last_id = None
     final = None
@@ -6131,9 +6159,9 @@ def cmd_wait(args) -> int:
         environ = dict(os.environ)
         at = dt.datetime.now(dt.timezone.utc)
         runner = str(agent.get("runner") or "cloud")
-        if was_running:
-            _retire_ended_plan(environ, runner, at)
-        _print_next_create(d, r, runner, environ, at)
+        _retire_ended_plan(environ, runner, _cloud_ended_at(run))
+        pushed = (run.get("git") or {}).get("branches")  # `create` starts from the head that `fetch` records
+        _print_next_create(d, r, runner, environ, at, f"keryx.py fetch --slug {args.slug} && " if pushed else "")
     return 0 if status == "FINISHED" else 2
 
 
@@ -6158,8 +6186,8 @@ def cmd_status(args) -> int:
                 else:
                     when = (f"resets at {limit['resetsAt']}" if limit.get("resetsAt")
                             else f"resets in {limit['resetsIn']}")
-                    ended = agent["runner"] in _plan_ended_map(dict(os.environ), dt.datetime.now(dt.timezone.utc))
-                    print(f"USAGE_LIMIT  {limit['kind']} limit; {'its plan has ended' if ended else when}")
+                    ended = _plan_ended_map(dict(os.environ), dt.datetime.now(dt.timezone.utc)).get(agent["runner"])
+                    print(f"USAGE_LIMIT  {limit['kind']} limit; {f'plan ended {ended}' if ended else when}")
         tail = [s for s in (cli_summary(e) for e in read_events(r / "events.ndjson")[-40:]) if s][-8:]
         print(json.dumps({"runner": agent["runner"], "round": r.name, "pid": run["pid"], "running": alive,
                           "status": "RUNNING" if alive else run.get("status"), "session": agent.get("sessionId"),
@@ -7002,16 +7030,17 @@ def cmd_mark(args) -> int:
     which lets a failed one hand its slug to the next executor."""
     d = slug_dir(args.slug)
     r = current_round(d)
-    before = json.loads((r / "run.json").read_text()).get("status") if (r / "run.json").exists() else None
+    before = json.loads((r / "run.json").read_text()) if (r / "run.json").exists() else {}
     record_status(r / "run.json", args.status)
     append_log(d, "review", f"round {r.name}: marked {args.status} by the coordinator",
                "the coordinator judged the round's report", str(r / "run.json"), args.status)
     environ = dict(os.environ)
-    if args.status == "ERROR" and before != "ERROR":
+    if args.status == "ERROR":
         try:
             run = json.loads((r / "run.json").read_text())
             runner = str(run.get("runner") or load_agent(d).get("runner") or "")
-            _retire_ended_plan(environ, runner, dt.datetime.now(dt.timezone.utc))
+            earlier = _parse_stamp(before.get("finishedAt")) if before.get("status") == "ERROR" else None
+            _retire_ended_plan(environ, runner, earlier or dt.datetime.now(dt.timezone.utc))
         except (OSError, LoopError, ValueError):
             pass
     if _budget_config(environ) is not None:
@@ -7076,7 +7105,8 @@ def cmd_cancel(args) -> int:
     run = json.loads((r / "run.json").read_text())
     if agent_is_local(agent):
         if pid_alive(run["pid"]):
-            record_status(r / "run.json", "CANCELLED")  # first, so a wait that sees it die knows why
+            with contextlib.suppress(OSError):  # a note for a wait that sees it die; it stays RUNNING until it has
+                save_json(r / "run.json", {**run, "stopRequested": now()})
             kill_tree(run["pid"])
         else:
             print(f"run {r.name} had already ended")

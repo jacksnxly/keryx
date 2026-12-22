@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -72,11 +73,50 @@ class HandOver(unittest.TestCase):
                 self.assertEqual(json.loads((d / "rounds" / "01" / "run.json").read_text())["status"], status)
                 self.assertEqual(self.limits(), {})
 
-    def test_reading_an_old_failure_again_retires_nothing(self):
-        env = self.env(ends={"cli": plan_end.ends_in(5)})
-        self.failed_round(env, status="ERROR")
-        cli(self.repo, ["wait", "--slug", "s"], env)
-        self.assertEqual(self.limits(), {})
+    def test_what_counts_is_when_the_round_failed_not_when_it_was_read(self):
+        for status, hours_ago, retired in (("ERROR", 30, False), ("RUNNING", 30, False),
+                                           ("ERROR", 1, True)):  # the last: the first wait broke off half-way
+            with self.subTest(status=status, hours_ago=hours_ago):
+                self.setUp()
+                env = self.env(ends={"cli": plan_end.ends_in(5)})
+                d, _ = self.failed_round(env, status=status)
+                then = time.time() - hours_ago * 3600
+                os.utime(d / "rounds" / "01" / "exit.code", (then, then))
+                cli(self.repo, ["wait", "--slug", "s"], env)
+                self.assertEqual("cli" in self.limits(), retired)
+
+    def cancel(self, d, alive):
+        run = json.loads((d / "rounds" / "01" / "run.json").read_text())
+        seen = {}
+
+        def kill(pid):
+            self.assertEqual(pid, run["pid"])
+            seen.update(json.loads((d / "rounds" / "01" / "run.json").read_text()))
+        with mock.patch.object(keryx, "pid_alive", return_value=alive), mock.patch.object(keryx, "kill_tree", kill):
+            self.assertEqual(cli(self.repo, ["cancel", "--slug", "s"], self.env())[0], 0)
+        return seen
+
+    def test_a_round_being_stopped_is_not_free_until_it_has_stopped(self):
+        d, _ = self.failed_round(self.env(), status="RUNNING")
+        seen = self.cancel(d, alive=True)
+        self.assertEqual(seen["status"], "RUNNING")
+        self.assertEqual(json.loads((d / "rounds" / "01" / "run.json").read_text())["status"], "CANCELLED")
+        # A wait that sees it die before `cancel` has written its status knows it was asked to stop.
+        (d / "rounds" / "01" / "run.json").write_text(json.dumps(seen))
+        cli(self.repo, ["wait", "--slug", "s"], self.env())
+        self.assertEqual(json.loads((d / "rounds" / "01" / "run.json").read_text())["status"], "CANCELLED")
+
+    def test_a_note_that_cannot_be_written_does_not_keep_the_executor_alive(self):
+        d, _ = self.failed_round(self.env(), status="RUNNING")
+        killed = []
+        with mock.patch.object(keryx, "pid_alive", return_value=True), \
+                mock.patch.object(keryx, "kill_tree", killed.append), \
+                mock.patch.object(keryx, "save_json", side_effect=PermissionError):
+            try:
+                cli(self.repo, ["cancel", "--slug", "s"], self.env())
+            except PermissionError:
+                pass
+        self.assertEqual(len(killed), 1)
 
     def test_a_rate_limit_on_the_last_day_is_not_retried_on_the_same_plan(self):
         env = self.env(ends={"cli": plan_end.ends_in(5)})
@@ -88,6 +128,7 @@ class HandOver(unittest.TestCase):
         self.assertEqual(self.limits()["cli"]["kind"], "plan ended")
         self.assertIn("--runner subagent", out)
         self.assertNotIn("then followup on this slug", out)
+        self.assertRegex(out, r"cli: plan ended \d{4}-")
 
     def test_a_later_usage_limit_does_not_replace_the_ended_plan(self):
         env = self.env()
@@ -98,16 +139,33 @@ class HandOver(unittest.TestCase):
         keryx.clear_limit(env, "cli")  # a meter with room knows nothing about the plan
         self.assertEqual(self.limits()["cli"]["kind"], "plan ended")
 
-    def test_a_cloud_failure_retires_the_plan_too(self):
+    def cloud_failure(self, hours_ago, git=None):
         env = machine(self.tmp, executors=["cloud", "subagent"], ends={"cloud": plan_end.ends_in(5)})
         d = self.repo / ".keryx" / "runs" / "c"
         (d / "rounds" / "01").mkdir(parents=True)
         (d / "rounds" / "01" / "run.json").write_text(json.dumps({"id": "r1", "status": "RUNNING"}))
         (d / "agent.json").write_text(json.dumps({"slug": "c", "runner": "cloud", "agentId": "a1"}))
+        made = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago)
+        ended = {"id": "r1", "status": "ERROR", "createdAt": made.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                 "durationMs": 60000, **({"git": git} if git else {})}
         with mock.patch.object(keryx, "_request", side_effect=ConnectionError), \
-                mock.patch.object(keryx, "call", return_value={"id": "r1", "status": "ERROR"}):
-            self.assertEqual(cli(self.repo, ["wait", "--slug", "c"], env)[0], 2)
+                mock.patch.object(keryx, "call", return_value=ended):
+            code, out, _ = cli(self.repo, ["wait", "--slug", "c"], env)
+        self.assertEqual(code, 2)
+        return out
+
+    def test_a_cloud_failure_retires_the_plan_too(self):
+        out = self.cloud_failure(1)
         self.assertEqual(self.limits()["cloud"]["kind"], "plan ended")
+        self.assertIn("next      keryx.py create --slug c --runner subagent", out)
+
+    def test_an_older_cloud_failure_does_not(self):
+        self.cloud_failure(30)
+        self.assertEqual(self.limits(), {})
+
+    def test_a_cloud_branch_is_fetched_before_the_next_executor_starts(self):
+        out = self.cloud_failure(1, {"branches": [{"repoUrl": "github.com/o/r", "branch": "b"}]})
+        self.assertIn("next      keryx.py fetch --slug c && keryx.py create --slug c --runner subagent", out)
 
     def test_the_next_command_survives_a_folder_with_a_space(self):
         with tempfile.TemporaryDirectory(prefix="my repo ") as self.tmp:
@@ -156,7 +214,8 @@ class FollowUps(unittest.TestCase):
             return ""
 
     def test_part_of_a_longer_name_is_no_reference(self):
-        for text in ("Fix legacy_old:1", "Fix x.old:1", "see http://h/old:1", "after elsewhere/old row 1"):
+        for text in ("Fix legacy_old:1", "Fix x.old:1", "see http://h/old:1", "https://ci.example/jobs?image=old:1", "image=old:1",
+                     "after elsewhere/old row 1"):
             with self.subTest(text=text):
                 self.setUp()
                 self.assertIn("FINISHED", self.finished(text))
@@ -164,6 +223,14 @@ class FollowUps(unittest.TestCase):
 
     def test_the_inbox_s_own_spelling_is_a_reference(self):
         self.assertIn("closed    old row 1", self.finished(f"Do {self.repo.name}/old row 1"))
+
+    def test_the_inbox_s_spelling_counts_in_a_folder_with_a_space(self):
+        with mock.patch.object(keryx, "main_worktree", return_value=self.repo.with_name("my repo")):
+            self.assertEqual(keryx._followups_named_in("Do my repo/old row 1, then other/old row 2"), [("old", 1)])
+
+    def test_a_refused_answer_leaves_a_fresh_checkout_clean(self):
+        self.assertEqual(cli(self.repo, ["answer", "--slug", "absent", "1", "yes"], self.env)[0], 1)
+        self.assertEqual(git(self.repo, "status", "--porcelain"), "")
 
     def test_a_reference_in_the_evidence_counts(self):
         self.rows("old", (1, "next", "Tidy", "safe"))
@@ -212,6 +279,21 @@ class FollowUps(unittest.TestCase):
                              capture_output=True, text=True, timeout=30)
         self.assertNotEqual(run.returncode, 0, run.stdout)
         self.assertEqual(self.log_of("a"), before)
+
+
+    def test_a_row_waits_while_another_session_writes(self):
+        """A short write is taken back under the log's own lock, so it can never take somebody else's row with it."""
+        import fcntl
+        self.rows("a", (1, "next", "One", "safe"))
+        with (self.repo / ".keryx" / "runs" / "a" / "decisions.tsv").open("ab") as held:
+            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
+            other = subprocess.Popen([sys.executable, str(TOOL), "log", "--slug", "a", "note", "Two", "w", "e", "r"],
+                                     cwd=self.repo, env={**os.environ, **self.env}, stdout=subprocess.DEVNULL)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                other.wait(timeout=2)
+            self.assertNotIn("Two", self.log_of("a"))
+        self.assertEqual(other.wait(timeout=30), 0)
+        self.assertIn("Two", self.log_of("a"))
 
 
 class QaTitle(unittest.TestCase):
