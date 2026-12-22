@@ -56,6 +56,8 @@ Usage (run from inside the target repository):
                     CANCELLED. A round whose mode is QA does not count against first-pass. Read-only.
                     --repo reads PATH/.keryx/runs and needs no git checkout; repeated, the counts add up.)
   keryx.py spend     [--root DIR]... [--since ISO] [--until ISO] [--json]
+  keryx.py turn      KIND [--wait SECONDS] [--as LABEL] -- COMMAND...
+                     (one shared place for KIND, then run COMMAND; `turn status` lists holders)
   keryx.py mark --slug S --status STATUS [--no-check]   (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
   keryx.py models    [--runner cli|cloud|glm]
   keryx.py create    --slug S --prompt-file F [--runner cli|cloud|glm|subagent|<provider>] [--model ID] [--ref REF]
@@ -7814,6 +7816,21 @@ def cmd_spend(args) -> int:
     return completed.returncode
 
 
+def cmd_turn(turn_args: list[str]) -> int:
+    """Replace this process with turn.py.
+
+    The caller signals the process it started. The place lock has to live on that
+    same pid, and so do the signals the command must see.
+    """
+    script = Path(__file__).resolve().parent / "turn.py"
+    try:
+        os.execv(sys.executable, [sys.executable, "-I", str(script), *turn_args])
+    except OSError as exc:
+        print(f"keryx: cannot run turn ({exc})", file=sys.stderr)
+        return 1
+    return 1
+
+
 def _positive_seconds(text: str) -> int:
     """A whole number of seconds, at least 1."""
     try:
@@ -7826,6 +7843,10 @@ def _positive_seconds(text: str) -> int:
 
 
 def main(argv=None) -> int:
+    # The command after `--` may repeat any keryx flag. Argparse would treat those as ours.
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["turn"]:
+        return cmd_turn(raw[1:])
     p = argparse.ArgumentParser(prog="keryx.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     pf = sub.add_parser("preflight")
@@ -8003,6 +8024,8 @@ def main(argv=None) -> int:
     a = sub.add_parser("artifacts")
     a.add_argument("--slug", required=True)
     a.add_argument("--download", action="store_true")
+    # `turn` is dispatched before argparse (see main). This entry only lists it in --help.
+    sub.add_parser("turn", help="hold one shared place for a kind, then run a command")
     # spend's own flags (--root, --since, --until, --json) pass through. A subparser with REMAINDER
     # still rejects a leading option, so parse_known_args keeps them and only spend receives them.
     sub.add_parser("spend", help="attribute token spend from local session logs", add_help=False)

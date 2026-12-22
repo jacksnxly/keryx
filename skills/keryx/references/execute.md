@@ -143,3 +143,7 @@ Before a third attempt on one problem, write down the premise the failed attempt
 ## Parallel slices (L)
 
 Up to 3 at once, each named `<slug>-<name>` and listed in the plan's Slices so the report counts its rounds, never two on the same file, spread across the configured executors when there are several. Merge each finished slice into your integration branch before the next depends on it. *(owner)*
+
+## Taking turns
+
+`keryx.py turn KIND [--wait SECONDS] [--as LABEL] -- COMMAND` holds one place for KIND and then runs COMMAND; `keryx.py turn status` lists the holders. Places come from `turns` in config.json (`dir`, and `kinds` with `places`, `minFreeMb` and `nice`); with no `kinds`, every kind has one place, and the lock files are the same ones a shell helper locks with flock. The command's own exit code comes back, and a full kind waits (an hour by default, `--wait 0` tries once) and exits 75 when nothing ran.
