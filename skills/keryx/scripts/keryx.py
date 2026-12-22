@@ -459,7 +459,8 @@ def append_log_rows(d: Path, rows: list[tuple[str, str, str, str, str]]) -> None
         data = text.encode()
         written = fh.write(data)
         if written != len(data):
-            os.ftruncate(fh.fileno(), start)
+            if os.fstat(fh.fileno()).st_size == start + written:  # without a lock, somebody's row may follow ours
+                os.ftruncate(fh.fileno(), start)
             raise LoopError(f"could not write {d / 'decisions.tsv'}: the disk is full; nothing was logged")
 
 
@@ -2827,7 +2828,11 @@ def _followups_lock() -> contextlib.AbstractContextManager:
     """Held from the check that a follow-up is open until it is closed, so two sessions cannot both take it.
     Without any run there is nothing to take, and nothing is created."""
     runs = state_root()
-    if not runs.is_dir():
+    try:
+        legacy = legacy_root().is_dir()
+    except LoopError:  # no repository here
+        legacy = False
+    if not runs.is_dir() and not legacy:
         return contextlib.nullcontext()
     ensure_ignored(runs.parent)
     return _locked_file(runs.parent / "followups")
@@ -2865,7 +2870,7 @@ def _close_followup(slug: str, row: int, how: str) -> bool:
 def _followups_named_in(text: str) -> list[tuple[str, int]]:
     """The follow-ups of this repository a text names, each once, with the repository in front (as the inbox prints
     them) or without."""
-    text = re.sub(r"\S+://\S+", " ", text)
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", " ", text)
     text = re.sub(rf"(?<![\w./:#@=-]){re.escape(main_worktree().name)}/", "", text)
     return list(dict.fromkeys((m.group(1), int(m.group(2))) for m in _INTAKE_REF.finditer(text)))
 
@@ -6021,21 +6026,22 @@ def _wait_cli(d: Path, args) -> int:
     return 0 if outcome["status"] == "FINISHED" else (3 if timed_out else 2)
 
 
-def _round_ended_at(r: Path) -> dt.datetime:
-    """When a local round ended: its exit code's time, or the last event of one that was killed without."""
-    for name in ("exit.code", "events.ndjson"):
+def _round_ended_at(r: Path, seen_alive: bool) -> dt.datetime:
+    """When a local round ended: its exit code's time. One that was killed without: now when this wait still saw
+    it alive, else its last event."""
+    for name in ("exit.code",) if seen_alive else ("exit.code", "events.ndjson"):
         with contextlib.suppress(OSError):
             return dt.datetime.fromtimestamp((r / name).stat().st_mtime, dt.timezone.utc)
     return dt.datetime.now(dt.timezone.utc)
 
 
-def _cloud_ended_at(run: dict) -> dt.datetime:
-    """When a cloud run ended: the API gives its creation and its wall-clock duration. Now when it gives neither."""
+def _cloud_ended_at(run: dict) -> dt.datetime | None:
+    """When a cloud run ended: the API gives its creation and its wall-clock duration. None when it does not."""
     try:
         made = dt.datetime.fromisoformat(run["createdAt"].replace("Z", "+00:00"))
         return _as_utc(made + dt.timedelta(milliseconds=run["durationMs"]))
     except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
-        return dt.datetime.now(dt.timezone.utc)
+        return None
 
 
 def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.datetime, first: str = "") -> None:
@@ -6058,6 +6064,7 @@ def _wait_local(d: Path, args) -> int:
     while True:
         initial_run = json.loads((current_round(d) / "run.json").read_text())
         was_running = initial_run.get("status") == "RUNNING"
+        seen_alive = was_running and pid_alive(initial_run["pid"])
         code = _wait_cli(d, args)
         r = current_round(d)
         run = json.loads((r / "run.json").read_text())
@@ -6067,7 +6074,7 @@ def _wait_local(d: Path, args) -> int:
         runner = str(run.get("runner") or load_agent(d).get("runner") or "")
         failed_now = was_running and run.get("status") == "ERROR"
         if run.get("status") == "ERROR":
-            _retire_ended_plan(environ, runner, _round_ended_at(r))
+            _retire_ended_plan(environ, runner, _round_ended_at(r, seen_alive))
         if not (failed_now and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0
                 and runner not in _plan_ended_map(environ, at)):
             if isinstance(limit, dict):
@@ -6103,6 +6110,7 @@ def cmd_wait(args) -> int:
     r = current_round(d)
     run = json.loads((r / "run.json").read_text())
     run_id, agent_id = run["id"], agent["agentId"]
+    was_running = run.get("status") not in TERMINAL_RUN_STATES
     deadline = time.monotonic() + args.timeout
     last_id = None
     final = None
@@ -6159,7 +6167,9 @@ def cmd_wait(args) -> int:
         environ = dict(os.environ)
         at = dt.datetime.now(dt.timezone.utc)
         runner = str(agent.get("runner") or "cloud")
-        _retire_ended_plan(environ, runner, _cloud_ended_at(run))
+        ended = _cloud_ended_at(run) or (at if was_running else None)
+        if ended:
+            _retire_ended_plan(environ, runner, ended)
         pushed = (run.get("git") or {}).get("branches")  # `create` starts from the head that `fetch` records
         _print_next_create(d, r, runner, environ, at, f"keryx.py fetch --slug {args.slug} && " if pushed else "")
     return 0 if status == "FINISHED" else 2
@@ -6206,7 +6216,9 @@ def branch_of(d: Path) -> str:
     for r in reversed(rounds(d)):
         run = json.loads((r / "run.json").read_text())
         for b in (run.get("git") or {}).get("branches") or []:
-            if b.get("branch") and (b.get("repoUrl") or agent["repo"]).rstrip("/").removesuffix(".git").lower() == agent["repo"].lower():
+            url = (b.get("repoUrl") or agent["repo"]).rstrip("/").removesuffix(".git").lower()
+            # The API's documentation shows it without the scheme.
+            if b.get("branch") and url.split("://")[-1] == agent["repo"].lower().split("://")[-1]:
                 return b["branch"]
     raise LoopError("the agent has not reported a branch yet (has a run finished?)")
 
@@ -7020,8 +7032,9 @@ def cmd_finish(args) -> int:
 def record_status(run_path: Path, status: str) -> None:
     """Write a round's outcome into its run.json, recording when it ended; the other fields stay."""
     run = json.loads(run_path.read_text()) if run_path.exists() else {}
+    if run.get("status") != status or not run.get("finishedAt"):  # saying it again does not make it end later
+        run["finishedAt"] = now()
     run["status"] = status
-    run["finishedAt"] = now()
     save_json(run_path, run)
 
 

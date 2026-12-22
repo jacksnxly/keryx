@@ -64,7 +64,7 @@ Use `keryx.py executors --slug <slug> --size <S|M|L>` with the optional `trial` 
 
 ### When a plan ends
 
-`setup --ends RUNNER=DATE` saves that runner's plan end in `config.json` (a date alone means 23:59:59Z that day, a full `YYYY-MM-DDTHH:MM:SSZ` is kept as given, `RUNNER=none` clears it, and the flag repeats). From that moment the runner is left out wherever a usage limit would leave it out, and every message says `plan ended <time>`; `create` and `followup` refuse it and name the next rung. During the last 24 hours a round of that runner that ends ERROR records the plan as ended no matter what the round printed, and `wait` prints the next `create` after a local ERROR; a switch to a different worktree after ERROR or EXPIRED carries the uncommitted files along, while after CANCELLED or STALLED they stay in the old worktree.
+`setup --ends RUNNER=DATE` saves that runner's plan end in `config.json` (a date alone means 23:59:59Z that day, a full `YYYY-MM-DDTHH:MM:SSZ` is kept as given, `RUNNER=none` clears it, and the flag repeats). From that moment the runner is left out wherever a usage limit would leave it out, and every message says `plan ended <time>`; `create` and `followup` refuse it and name the next rung. During the last 24 hours a round of that runner that ends ERROR records the plan as ended no matter what the round printed, and `wait` prints the next `create` after an ERROR; a switch to a different worktree after ERROR or EXPIRED carries the uncommitted files along, while after CANCELLED or STALLED they stay in the old worktree.
 
 ### The plan that resets first
 

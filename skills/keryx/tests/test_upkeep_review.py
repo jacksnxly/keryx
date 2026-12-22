@@ -1,5 +1,6 @@
 """What two fresh reviewers found in follow-ups, plan ends and turns, each pinned by a test that failed first."""
 
+import contextlib
 import datetime as dt
 import json
 import os
@@ -85,6 +86,31 @@ class HandOver(unittest.TestCase):
                 cli(self.repo, ["wait", "--slug", "s"], env)
                 self.assertEqual("cli" in self.limits(), retired)
 
+    def test_a_round_that_died_while_we_watched_failed_now(self):
+        env = self.env(ends={"cli": plan_end.ends_in(5)})
+        for alive, retired in ((True, True), (False, False)):
+            with self.subTest(alive=alive):
+                self.setUp()
+                env = self.env(ends={"cli": plan_end.ends_in(5)})
+                d, _ = self.failed_round(env, status="RUNNING")
+                (d / "rounds" / "01" / "exit.code").unlink()
+                then = time.time() - 30 * 3600  # its last event; how long it lived after that is known only by watching
+                os.utime(d / "rounds" / "01" / "events.ndjson", (then, then))
+                with mock.patch.object(keryx, "pid_alive", side_effect=[alive] + [False] * 50):
+                    cli(self.repo, ["wait", "--slug", "s"], env)
+                self.assertEqual("cli" in self.limits(), retired)
+
+    def test_marking_a_failure_twice_keeps_its_time(self):
+        env = self.env(ends={"subagent": plan_end.ends_in(5)})
+        d = self.repo / ".keryx" / "runs" / "m"
+        (d / "rounds" / "01").mkdir(parents=True)
+        (d / "agent.json").write_text(json.dumps({"slug": "m", "runner": "subagent"}))
+        (d / "rounds" / "01" / "run.json").write_text(json.dumps(
+            {"runner": "subagent", "status": "ERROR", "finishedAt": plan_end.ends_in(-30)}))
+        for _ in range(3):
+            self.assertEqual(cli(self.repo, ["mark", "--slug", "m", "--status", "ERROR"], env)[0], 0)
+        self.assertEqual(self.limits(), {})
+
     def cancel(self, d, alive):
         run = json.loads((d / "rounds" / "01" / "run.json").read_text())
         seen = {}
@@ -139,15 +165,16 @@ class HandOver(unittest.TestCase):
         keryx.clear_limit(env, "cli")  # a meter with room knows nothing about the plan
         self.assertEqual(self.limits()["cli"]["kind"], "plan ended")
 
-    def cloud_failure(self, hours_ago, git=None):
+    def cloud_failure(self, hours_ago, git=None, was="RUNNING"):
         env = machine(self.tmp, executors=["cloud", "subagent"], ends={"cloud": plan_end.ends_in(5)})
         d = self.repo / ".keryx" / "runs" / "c"
         (d / "rounds" / "01").mkdir(parents=True)
-        (d / "rounds" / "01" / "run.json").write_text(json.dumps({"id": "r1", "status": "RUNNING"}))
+        (d / "rounds" / "01" / "run.json").write_text(json.dumps({"id": "r1", "status": was}))
         (d / "agent.json").write_text(json.dumps({"slug": "c", "runner": "cloud", "agentId": "a1"}))
-        made = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago)
-        ended = {"id": "r1", "status": "ERROR", "createdAt": made.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
-                 "durationMs": 60000, **({"git": git} if git else {})}
+        made = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=hours_ago or 0)
+        ended = {"id": "r1", "status": "ERROR", **({"git": git} if git else {})}
+        if hours_ago is not None:
+            ended.update(createdAt=made.strftime("%Y-%m-%dT%H:%M:%S.000Z"), durationMs=60000)
         with mock.patch.object(keryx, "_request", side_effect=ConnectionError), \
                 mock.patch.object(keryx, "call", return_value=ended):
             code, out, _ = cli(self.repo, ["wait", "--slug", "c"], env)
@@ -162,6 +189,16 @@ class HandOver(unittest.TestCase):
     def test_an_older_cloud_failure_does_not(self):
         self.cloud_failure(30)
         self.assertEqual(self.limits(), {})
+
+    def test_a_cloud_failure_without_a_time_counts_once(self):
+        self.cloud_failure(None, was="ERROR")
+        self.assertEqual(self.limits(), {})
+
+    def test_the_api_s_own_repository_spelling_is_the_same_repository(self):
+        self.cloud_failure(1, {"branches": [{"repoUrl": "github.com/o/r", "branch": "b"}]})
+        d = self.repo / ".keryx" / "runs" / "c"
+        (d / "agent.json").write_text(json.dumps({"repo": "https://github.com/o/r"}))
+        self.assertEqual(keryx.branch_of(d), "b")
 
     def test_a_cloud_branch_is_fetched_before_the_next_executor_starts(self):
         out = self.cloud_failure(1, {"branches": [{"repoUrl": "github.com/o/r", "branch": "b"}]})
@@ -227,6 +264,21 @@ class FollowUps(unittest.TestCase):
     def test_the_inbox_s_spelling_counts_in_a_folder_with_a_space(self):
         with mock.patch.object(keryx, "main_worktree", return_value=self.repo.with_name("my repo")):
             self.assertEqual(keryx._followups_named_in("Do my repo/old row 1, then other/old row 2"), [("old", 1)])
+
+    def test_a_link_s_label_is_a_reference(self):
+        self.assertEqual(keryx._followups_named_in("Fix [old:1](https://ci.example/job:2)"), [("old", 1)])
+
+    def test_a_run_from_before_keryx_1_2_is_claimed_once_too(self):
+        self.rows("old", (1, "next", "Tidy", "safe"))
+        legacy = self.repo / ".git" / "cursor-loop"
+        (self.repo / ".keryx" / "runs").rename(legacy)
+        self.assertNotIsInstance(self.locked(), contextlib.nullcontext)
+
+    def locked(self):
+        before = os.getcwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, before)
+        return keryx._followups_lock()
 
     def test_a_refused_answer_leaves_a_fresh_checkout_clean(self):
         self.assertEqual(cli(self.repo, ["answer", "--slug", "absent", "1", "yes"], self.env)[0], 1)
