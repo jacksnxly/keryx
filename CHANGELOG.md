@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.10.1 — 2026-12-22
+
+- **`turn` can cap memory.** `maxMemMb` on a kind in `turns` runs its command in a systemd scope of its own: it gets no swap and is killed at the limit with exit 137, so a runaway build never takes another session with it. Where `systemd-run --user` does not work, the command runs without a limit and says so.
+
 ## 1.10.0 — 2026-12-22
 
 - **Follow-ups close, and the inbox is a list again.** One repository had 614 open `next` rows, only a handful of them repeats: nothing ever closed or aged a row. Now `log … --from SLUG:ROW` closes the follow-up a run starts from, `finish` closes every follow-up the run's intake names, and `answer --also ROW` gives several rows one answer. `log next` names open rows that read alike (`alike     SLUG row N: …`) and never refuses. `inbox` shows every question, every `ask` row and the newest 20 `start` rows (`--limit N`, 0 for all) and counts the rest: `start` rows marked safe and older than 14 days (`repo --followup-days N`), rows dated ahead, deferred minors (`--old` shows them). What waits for the owner, a risk or a price never ages out, and nothing is deleted. The 614 rows print as 52 lines.

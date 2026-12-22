@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -53,8 +54,10 @@ class CommandFailed(Exception):
 
 
 class Kind:
-    def __init__(self, places: int = 1, min_free_mb: int | None = None, nice: int | None = None):
+    def __init__(self, places: int = 1, min_free_mb: int | None = None, nice: int | None = None,
+                 max_mem_mb: int | None = None):
         self.places = places
+        self.max_mem_mb = max_mem_mb
         self.min_free_mb = min_free_mb
         self.nice = nice
 
@@ -142,13 +145,14 @@ def _parse_kind(name: object, spec: object) -> Kind:
         raise SettingsError(f"turns: kind {name!r} is not a name")
     if not isinstance(spec, dict):
         raise SettingsError(f"turns: kind {name!r} must be an object")
-    unknown = sorted(set(spec) - {"places", "minFreeMb", "nice"})
+    unknown = sorted(set(spec) - {"places", "minFreeMb", "maxMemMb", "nice"})
     if unknown:
         raise SettingsError(f"turns: kind {name!r} has unknown settings {', '.join(unknown)}")
     places = _whole(spec["places"], f"kind {name!r} places", 1) if "places" in spec else 1
     min_free = _whole(spec["minFreeMb"], f"kind {name!r} minFreeMb", 0) if "minFreeMb" in spec else None
     nice = _whole(spec["nice"], f"kind {name!r} nice", None) if "nice" in spec else None
-    return Kind(places, min_free, nice)
+    max_mem = _whole(spec["maxMemMb"], f"kind {name!r} maxMemMb", 1) if "maxMemMb" in spec else None
+    return Kind(places, min_free, nice, max_mem)
 
 
 def parse_turns(raw: object) -> Turns:
@@ -348,7 +352,20 @@ def session_label() -> str:
     return lines[0].strip()
 
 
-def start_command(cmd: tuple[str, ...], nice: int | None, info: Path, label: str) -> subprocess.Popen:
+def memory_box(limit_mb: int) -> tuple[str, ...]:
+    """The words in front of a command that must not use more than `limit_mb`: a systemd scope of its own, killed at
+    the limit (exit 137). No swap and no softer limit below it: with a MemoryHigh= the kernel slowed a runaway command
+    down so far that it held its place instead of dying. Empty where there is no user manager."""
+    run = ("systemd-run", "--user", "--scope", "--quiet", "--collect")
+    try:
+        works = subprocess.run([*run, "true"], stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    return (*run, "-p", f"MemoryMax={limit_mb}M", "-p", "MemorySwapMax=0") if works.returncode == 0 else ()
+
+
+def start_command(cmd: tuple[str, ...], nice: int | None, info: Path, label: str,
+                  max_mem_mb: int | None = None) -> subprocess.Popen:
     """Start the command in its own session and without this process's lock.
 
     The lock stays here, so the place is freed when this process ends and not
@@ -362,6 +379,12 @@ def start_command(cmd: tuple[str, ...], nice: int | None, info: Path, label: str
     prefix = f"{safe} since {stamp} pid ".encode()
     suffix = f" ({program})\n".encode()
     info_path = os.fsencode(info)
+    # A command that does not exist stays outside the box, so it fails with its own message and code.
+    if max_mem_mb is not None and shutil.which(cmd[0]):
+        box = memory_box(max_mem_mb)
+        if not box:
+            print("keryx: no memory limit: systemd-run does not work here", file=sys.stderr, flush=True)
+        cmd = (*box, *cmd)
 
     def prepare() -> None:
         if nice is not None:
@@ -480,7 +503,7 @@ def run(directory: Path, kind: str, spec: Kind, req: Request) -> int:
         label = req.label if req.label is not None else session_label()
         info = directory / f"{kind}.{place}.info"
         launch["on"] = True
-        proc = start_command(req.cmd, spec.nice, info, label)
+        proc = start_command(req.cmd, spec.nice, info, label, spec.max_mem_mb)
         pending["proc"] = proc
         launch["on"] = False
         signaled = launch["sig"]
