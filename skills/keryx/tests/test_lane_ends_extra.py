@@ -278,6 +278,14 @@ class ARenewedPlanComesBack(unittest.TestCase):
                 self.assertEqual(cli(repo, ["executors"], env)[1].split(), ["cli"])
                 self.assertEqual(list(json.loads(limits.read_text())), ["subagent"])
 
+    def test_the_message_names_when_it_was_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _two_commit_repo(tmp)[0]
+            env = machine(tmp, executors=["cli", "subagent"])
+            Path(env["KERYX_CONFIG"]).with_name("limits.json").write_text(json.dumps({"cli": {
+                "kind": "plan ended", "until": "2099-12-31T00:00:00Z", "recorded": "2026-01-02T03:04:05Z"}}))
+            self.assertIn("cli: plan ended 2026-01-02T03:04:05Z", cli(repo, ["executors"], env)[2])
+
     def test_a_usage_limit_is_not_lifted_by_a_new_end(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _two_commit_repo(tmp)[0]

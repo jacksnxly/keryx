@@ -3280,7 +3280,8 @@ PLAN_ENDED_UNTIL = "2099-12-31T00:00:00Z"
 
 
 def _recorded_plan_ends(environ: dict, at: dt.datetime) -> dict[str, str]:
-    """Runners a last-day failure already retired, while that record is still in force. Never raises."""
+    """Runners a last-day failure already retired, mapped to when that was recorded, while the record is in force.
+    Never raises."""
     try:
         moment = _as_utc(at)
     except (AttributeError, TypeError, ValueError, OverflowError):
@@ -3292,7 +3293,8 @@ def _recorded_plan_ends(environ: dict, at: dt.datetime) -> dict[str, str]:
         until = entry.get("until")
         parsed = _parse_stamp(until)
         if parsed is not None and parsed > moment and isinstance(until, str):
-            found[name] = until
+            seen = entry.get("recorded")
+            found[name] = seen if _parse_stamp(seen) else until
     return found
 
 
