@@ -266,7 +266,8 @@ class FollowUps(unittest.TestCase):
             self.assertEqual(keryx._followups_named_in("Do my repo/old row 1, then other/old row 2"), [("old", 1)])
 
     def test_a_link_s_label_is_a_reference(self):
-        self.assertEqual(keryx._followups_named_in("Fix [old:1](https://ci.example/job:2)"), [("old", 1)])
+        with mock.patch.object(keryx, "main_worktree", return_value=self.repo):  # the tests may run outside a checkout
+            self.assertEqual(keryx._followups_named_in("Fix [old:1](https://ci.example/job:2)"), [("old", 1)])
 
     def test_a_run_from_before_keryx_1_2_is_claimed_once_too(self):
         self.rows("old", (1, "next", "Tidy", "safe"))
