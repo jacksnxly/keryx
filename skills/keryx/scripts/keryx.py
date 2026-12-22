@@ -77,7 +77,8 @@ Usage (run from inside the target repository):
   keryx.py artifacts --slug S [--download]   (cloud)
   keryx.py usage     --slug S                (cloud)
   keryx.py archive   --slug S                (cloud)
-  keryx.py log       --slug S PHASE DECISION WHY EVIDENCE RESULT   (the coordinator's own row)
+  keryx.py log       --slug S PHASE DECISION WHY EVIDENCE RESULT [--from SLUG:ROW]
+                    (the coordinator's own row; --from closes that open follow-up as started as this slug)
   keryx.py review-brief --slug S [--base REF] [--head REF] [--risk] [--hotfix]   (write the fresh reviewer's brief;
                         print how to dispatch it)
   keryx.py report    --slug S [--head REF]   (draft docs/keryx/<date>-<slug>.md, the run report the coordinator fills in)
@@ -2785,6 +2786,192 @@ def _open_followups(rows: list[tuple[int, list[str]]]) -> list[tuple[int, list[s
             and number not in answered]
 
 
+def _followup_starts(grant: str, result: str) -> bool:
+    """The owner's followups grant: `safe` starts safe rows, `all` starts safe and risk. A price never starts."""
+    return (grant == "safe" and result == "safe") or (grant == "all" and result in {"safe", "risk"})
+
+
+_FROM_SPEC = re.compile(r"([a-z0-9][a-z0-9-]{0,60}):([1-9]\d*)")
+# An intake names a follow-up as `SLUG row N`, `SLUG:N` or `SLUG#N`. The slug is its own word, so a longer
+# name that merely ends the same way is not a reference.
+_INTAKE_REF = re.compile(r"(?<![a-z0-9-])([a-z0-9][a-z0-9-]{0,60})(?: row |:|#)([1-9]\d*)\b")
+_TEXT_DATE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+_WORD = re.compile(r"[a-z0-9]{2,}")
+# Weighted overlap of half the words. A follow-up and a reworded next row about the same rate limit land
+# well above this; a row that only shares an ordinary word lands below it, so a repeat is named and an
+# unrelated row is not.
+ALIKE_MIN = 0.5
+DEFAULT_FOLLOWUP_DAYS = 14
+
+
+def _named_open_followups(specs: list[str]) -> list[tuple[str, int]]:
+    """The open follow-ups `log --from` names. Every spec is checked before the caller writes anything."""
+    named = []
+    seen = set()
+    for spec in specs:
+        match = _FROM_SPEC.fullmatch(spec)
+        if match is None:
+            raise LoopError(f"--from {spec} must name an open follow-up as SLUG:ROW")
+        slug, row = match.group(1), int(match.group(2))
+        if (slug, row) in seen:
+            continue
+        seen.add((slug, row))
+        rows = read_log_rows(slug_dir(slug, must_exist=False))
+        if not any(number == row for number, _ in _open_followups(rows)):
+            raise LoopError(f"{slug} row {row} is not an open follow-up")
+        named.append((slug, row))
+    return named
+
+
+def _close_followup(slug: str, row: int, how: str) -> bool:
+    """Close one open follow-up and say so. A row that is not open is left as it is, and nothing is deleted."""
+    rows = read_log_rows(slug_dir(slug, must_exist=False))
+    if not any(number == row for number, _ in _open_followups(rows)):
+        return False
+    _append_owner_row(slug, "answer", f"row {row}: {how}", "-", "-", "closed")
+    print(f"closed    {slug} row {row}: {how}")
+    return True
+
+
+def _close_intake_followups(slug: str, rows: list[tuple[int, list[str]]]) -> None:
+    """When a run has finished, close the open follow-ups its intake rows name. Any other phase names nothing."""
+    seen = set()
+    for _, cells in rows:
+        if cells[1] != "intake":
+            continue
+        for match in _INTAKE_REF.finditer(cells[2]):
+            named = (match.group(1), int(match.group(2)))
+            if named in seen:
+                continue
+            seen.add(named)
+            _close_followup(named[0], named[1], f"done in {slug}")
+
+
+def _word_set(text: str) -> set[str]:
+    return set(_WORD.findall(text.casefold()))
+
+
+def _alike_followups(text: str, skip: tuple[str, int]) -> list[tuple[str, int, str]]:
+    """Up to three open follow-ups in this repository whose rare words overlap `text`.
+
+    `skip` is the row just logged: it would match itself. Rarity is how few open follow-ups use a word,
+    so a word they all share barely counts. The row is still logged either way.
+    """
+    runs = state_root()
+    if not runs.is_dir():
+        return []
+    found = []
+    try:
+        folders = list(runs.iterdir())
+    except OSError:
+        return []
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        try:
+            rows = read_log_rows(folder)
+        except (OSError, ValueError):
+            continue
+        for number, cells in _open_followups(rows):
+            if (folder.name, number) == skip:
+                continue
+            found.append((folder.name, number, cells[2], _word_set(cells[2])))
+    if not found:
+        return []
+    df: dict[str, int] = {}
+    for _, _, _, words in found:
+        for word in words:
+            df[word] = df.get(word, 0) + 1
+    query = _word_set(text)
+
+    def weight(word: str) -> float:
+        seen = df.get(word, 0)
+        return 1.0 / seen if seen else 1.0
+
+    scored = []
+    for slug, row, body, words in found:
+        whole = query | words
+        total = sum(weight(word) for word in whole)
+        if total == 0:
+            continue
+        score = sum(weight(word) for word in query & words) / total
+        if score >= ALIKE_MIN:
+            scored.append((-score, slug, row, body))
+    scored.sort()
+    return [(slug, row, body) for _, slug, row, body in scored[:3]]
+
+
+def _dates_in(text: str) -> list[dt.date]:
+    found = []
+    for match in _TEXT_DATE.finditer(text):
+        try:
+            found.append(dt.datetime.strptime(match.group(1), "%Y-%m-%d").date())
+        except ValueError:
+            continue
+    return found
+
+
+def _followup_hold(cells: list[str], today: dt.date, days: int, now: dt.datetime) -> str | None:
+    """Why a follow-up leaves the inbox, or None when it stays. Nothing is deleted either way.
+
+    A risk or a price never ages out. A safe row does: a date still ahead waits, and a date that has
+    arrived since the row was written starts its age over. A deferred minor waits with them.
+    """
+    if "(deferred" in cells[2].split(":", 1)[0].casefold():
+        return "deferred"
+    if cells[5] != "safe":
+        return None
+    dates = _dates_in(cells[2])
+    if any(day > today for day in dates):
+        return "later"
+    moment = _parse_stamp(cells[0])
+    if moment is None:
+        return None
+    arrived = [day for day in dates if moment.date() < day <= today]
+    if arrived:
+        day = max(arrived)
+        moment = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc)
+    if now - moment > dt.timedelta(days=days):
+        return "older"
+    return None
+
+
+def _followup_days_for(runs: Path) -> int:
+    """How many days a safe follow-up stays in the inbox. A missing or unusable setting keeps the default."""
+    path = runs.parent / "config.json"
+    if not path.exists():
+        return DEFAULT_FOLLOWUP_DAYS
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return DEFAULT_FOLLOWUP_DAYS
+    if not isinstance(data, dict):
+        return DEFAULT_FOLLOWUP_DAYS
+    value = data.get("followupDays", DEFAULT_FOLLOWUP_DAYS)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return DEFAULT_FOLLOWUP_DAYS
+    return value
+
+
+def _inbox_tail(repository: str, days: int, counts: dict) -> str:
+    """One line for what this repository's inbox left out. Aged rows come back with `inbox --old`."""
+    parts = []
+    if counts["older"]:
+        unit = "day" if days == 1 else "days"
+        parts.append(f"{counts['older']} older than {days} {unit}")
+    if counts["later"]:
+        parts.append(f"{counts['later']} dated later")
+    if counts["deferred"]:
+        word = "minor" if counts["deferred"] == 1 else "minors"
+        parts.append(f"{counts['deferred']} deferred {word}")
+    if counts["more"]:
+        parts.append(f"{counts['more']} more")
+    line = f"{repository}  " + ", ".join(parts)
+    if counts["older"] or counts["later"] or counts["deferred"]:
+        line += " — inbox --old"
+    return line
+
+
 def _short_age(timestamp: str) -> str:
     try:
         moment = dt.datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
@@ -2821,9 +3008,16 @@ def _inbox_repositories(environ: dict, include_roots: bool) -> list[tuple[str, P
     return repositories
 
 
-def _print_inbox(environ: dict, include_roots: bool) -> None:
+def _print_inbox(environ: dict, include_roots: bool, limit: int = 20, show_old: bool = False) -> None:
+    """Every question and every ask row, plus the newest start rows. The rest is counted, never deleted."""
+    if limit < 0:
+        raise LoopError("--limit must be 0 (all) or more")
+    now = dt.datetime.now(dt.timezone.utc)
+    today = now.date()
     questions = []
-    followups = []
+    visible = []
+    tails = []
+    grants = {}
     for repository, runs in _inbox_repositories(environ, include_roots):
         if not runs.is_dir():
             continue
@@ -2831,6 +3025,11 @@ def _print_inbox(environ: dict, include_roots: bool) -> None:
             folders = list(runs.iterdir())
         except OSError:
             continue
+        days = _followup_days_for(runs)
+        grant = _grant_lookup(environ, "followups", repository)
+        grants[repository] = grant
+        counts = {"older": 0, "later": 0, "deferred": 0, "more": 0}
+        starts = []
         for folder in folders:
             if not folder.is_dir():
                 continue
@@ -2840,10 +3039,25 @@ def _print_inbox(environ: dict, include_roots: bool) -> None:
                 continue
             questions.extend((repository, folder.name, number, cells)
                              for number, cells in _open_questions(rows))
-            followups.extend((repository, folder.name, number, cells)
-                             for number, cells in _open_followups(rows))
+            for number, cells in _open_followups(rows):
+                item = (repository, folder.name, number, cells)
+                reason = _followup_hold(cells, today, days, now)
+                if reason is not None and not show_old:
+                    counts[reason] += 1
+                    continue
+                # An aged row brought back with --old stays outside the newest-start cap.
+                if reason is None and _followup_starts(grant, cells[5]):
+                    starts.append(item)
+                else:
+                    visible.append(item)
+        starts.sort(key=lambda item: (item[3][0], item[2]), reverse=True)  # newest first, so the cap keeps those
+        shown = starts if limit == 0 else starts[:limit]
+        counts["more"] = len(starts) - len(shown)
+        visible.extend(shown)
+        if any(counts.values()):
+            tails.append(_inbox_tail(repository, days, counts))
     questions.sort(key=lambda item: (item[3][0], item[0], item[1], item[2]))  # oldest first, whatever the listing's order
-    followups.sort(key=lambda item: (item[3][0], item[0], item[1], item[2]))
+    visible.sort(key=lambda item: (item[3][0], item[0], item[1], item[2]))
     for repository, slug, number, cells in questions:
         print(f"{repository}/{slug} row {number}  {_short_age(cells[0])}  {cells[2][len('owner: '):]}")
         if cells[4] not in {"", "-", "'-"}:
@@ -2851,13 +3065,12 @@ def _print_inbox(environ: dict, include_roots: bool) -> None:
                 print(f"    {option}")
         if cells[3] not in {"", "-", "'-"}:
             print(f"    blocks: {cells[3]}")
-    for repository, slug, number, cells in followups:
-        grant = _grant_lookup(environ, "followups", repository)
-        starts = ((grant == "safe" and cells[5] == "safe")
-                  or (grant == "all" and cells[5] in {"safe", "risk"}))
-        verdict = "start" if starts else "ask"
+    for repository, slug, number, cells in visible:
+        verdict = "start" if _followup_starts(grants[repository], cells[5]) else "ask"
         print(f"{verdict}  {repository}/{slug} row {number}  {cells[2]}")
-    if not questions and not followups:
+    for line in tails:
+        print(line)
+    if not questions and not visible and not tails:
         print("inbox empty")
 
 
@@ -6186,14 +6399,14 @@ def _next_lines(rows: list[tuple[int, list[str]]]) -> list[str]:
     grant = _grant_lookup(environ, "followups", repository)
     lines = []
     for _, cells in _open_followups(rows):
-        starts = ((grant == "safe" and cells[5] == "safe")
-                  or (grant == "all" and cells[5] in {"safe", "risk"}))
+        starts = _followup_starts(grant, cells[5])
         lines.append(f"next      {'start' if starts else 'ask'}  {cells[2]}")
     return lines
 
 
 def _finish_rows_output(d: Path, slug: str, final: str, rows: list[tuple[int, list[str]]],
                          finish_rows: list[list[str]], extra: list[str]) -> None:
+    _close_intake_followups(slug, rows)  # only once this path is about to print FINISHED
     started = dt.datetime.strptime(rows[0][1][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     wall = (dt.datetime.now(dt.timezone.utc) - started).total_seconds()
     print(f"FINISHED  {slug}  head {final[:12]}")
@@ -6202,7 +6415,7 @@ def _finish_rows_output(d: Path, slug: str, final: str, rows: list[tuple[int, li
         print(line)
     for cells in finish_rows:
         print(f"shipped   {cells[2]} — {cells[5]}")
-    for line in _next_lines(rows):
+    for line in _next_lines(read_log_rows(d)):
         print(line)
 
 
@@ -6394,6 +6607,7 @@ def cmd_finish(args) -> int:
         return (f"review    {path}  head {r['head'][:12]}, {where}  "
                 f"P0 {c['P0']} · P1 {c['P1']} · P2 {c['P2']} · P3 {c['P3']}")
 
+    _close_intake_followups(args.slug, rows)  # only once this path is about to print FINISHED
     started = dt.datetime.strptime(rows[0][1][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     wall = (dt.datetime.now(dt.timezone.utc) - started).total_seconds()
     print(f"FINISHED  {args.slug}  head {final[:12]}")
@@ -6417,7 +6631,7 @@ def cmd_finish(args) -> int:
         print(f"deferred  {c[2]}")
     for slug, what in opened:
         print(f"followup  {slug}: {what}")
-    for line in _next_lines(rows):
+    for line in _next_lines(read_log_rows(d)):
         print(line)
     folders = run_folders(d)
     counted = [folder_rounds(f) for f in folders]
@@ -6604,6 +6818,9 @@ def cmd_log(args) -> int:
         _refuse_executor()
     if phase == "next" and args.result not in {"safe", "risk", "price"}:
         raise LoopError('a next row\'s result must be "safe", "risk" or "price"')
+    taken = _named_open_followups(args.taken_from)
+    if taken and os.environ.get("KERYX_EXECUTOR") == "1":
+        raise LoopError("an executor may not close a follow-up")
     d = slug_dir(args.slug, must_exist=False)
     runs = state_root()
     if d.parent == runs:  # a run under .keryx/, whose folder ignores itself; a legacy run keeps its own
@@ -6621,9 +6838,15 @@ def cmd_log(args) -> int:
                 raise LoopError(f"row {n} was already replaced by row {i}; replace row {i} instead")
     append_log(d, phase, decision, args.why, args.evidence, args.result)
     lines = (d / "decisions.tsv").read_text().splitlines()
-    print(f"{d / 'decisions.tsv'}  row {len(lines) - 1}")  # the header is not a row
+    number = len(lines) - 1
+    print(f"{d / 'decisions.tsv'}  row {number}")  # the header is not a row
     if not standard_phase(phase):
         print(f"{phase} is not a standard phase", file=sys.stderr)
+    for source, row in taken:
+        _close_followup(source, row, f"started as {args.slug}")
+    if phase == "next":
+        for source, row, body in _alike_followups(decision, (args.slug, number)):
+            print(f"alike     {source} row {row}: {body}")
     return 0
 
 
@@ -6669,30 +6892,42 @@ def _read_repo_settings() -> dict:
     return data
 
 
+def _shown_followup_days(settings: dict) -> int:
+    value = settings.get("followupDays", DEFAULT_FOLLOWUP_DAYS)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return DEFAULT_FOLLOWUP_DAYS
+    return value
+
+
 def _repo_settings_lines(settings: dict) -> list[str]:
     ci = settings.get("ci") or "not set"
     report = settings.get("report") or "committed"
-    return [f"ci      {ci}", f"report  {report}"]
+    return [f"ci      {ci}", f"report  {report}", f"followups  {_shown_followup_days(settings)} days"]
 
 
 def cmd_repo(args) -> int:
-    if args.ci is not None or args.report is not None:
+    changing = args.ci is not None or args.report is not None or args.followup_days is not None
+    if changing:
         _refuse_executor()
     settings = _read_repo_settings()
-    if args.ci is not None or args.report is not None:
-        if args.ci is not None:
-            if not args.ci.strip():
-                raise LoopError("--ci needs a command")
-            if looks_secret(args.ci):
-                raise LoopError("that CI command looks like a credential; repository settings never store secrets")
-            settings["ci"] = args.ci
-        if args.report is not None:
-            settings["report"] = args.report
-        path = _repo_settings_path()
-        ensure_ignored(path.parent)
-        _write_json_atomic(path, settings, ".repo-config-")
+    if not changing:
+        print("\n".join(_repo_settings_lines(settings)))
         return 0
-    print("\n".join(_repo_settings_lines(settings)))
+    if args.followup_days is not None and args.followup_days < 1:
+        raise LoopError("--followup-days must be at least 1")
+    if args.ci is not None:
+        if not args.ci.strip():
+            raise LoopError("--ci needs a command")
+        if looks_secret(args.ci):
+            raise LoopError("that CI command looks like a credential; repository settings never store secrets")
+        settings["ci"] = args.ci
+    if args.report is not None:
+        settings["report"] = args.report
+    if args.followup_days is not None:
+        settings["followupDays"] = args.followup_days
+    path = _repo_settings_path()
+    ensure_ignored(path.parent)
+    _write_json_atomic(path, settings, ".repo-config-")
     return 0
 
 
@@ -6751,15 +6986,21 @@ def cmd_answer(args) -> int:
     rows = read_log_rows(folder)
     open_rows = {number for number, _ in _open_questions(rows)}
     open_rows.update(number for number, _ in _open_followups(rows))
-    if args.row not in open_rows:
-        raise LoopError(f"row {args.row} is not an open question or follow-up")
-    _, number = _append_owner_row(args.slug, "answer", f"row {args.row}: {args.text}", "-", "-", "closed")
-    print(f"{folder / 'decisions.tsv'}  row {number}")
+    wanted = []
+    for number in [args.row, *args.also]:
+        if number not in wanted:
+            wanted.append(number)
+    missing = [number for number in wanted if number not in open_rows]
+    if missing:
+        raise LoopError(f"row {missing[0]} is not an open question or follow-up")
+    for number in wanted:
+        _, written = _append_owner_row(args.slug, "answer", f"row {number}: {args.text}", "-", "-", "closed")
+        print(f"{folder / 'decisions.tsv'}  row {written}")
     return 0
 
 
 def cmd_inbox(args) -> int:
-    _print_inbox(dict(os.environ), args.all)
+    _print_inbox(dict(os.environ), args.all, args.limit, args.old)
     return 0
 
 
@@ -7363,8 +7604,11 @@ def main(argv=None) -> int:
     answer.add_argument("--slug", required=True)
     answer.add_argument("row", type=int)
     answer.add_argument("text")
+    answer.add_argument("--also", action="append", type=int, default=[], help="close this row with the same answer")
     inbox = sub.add_parser("inbox")
     inbox.add_argument("--all", action="store_true", help="read every repository under the configured roots")
+    inbox.add_argument("--limit", type=int, default=20, help="start rows to show per repository (0 shows all)")
+    inbox.add_argument("--old", action="store_true", help="also show aged, dated-ahead and deferred follow-ups")
     steps = sub.add_parser("steps")
     steps.add_argument("--slug", required=True)
     steps.add_argument("names", nargs="+", metavar="NAME")
@@ -7383,6 +7627,8 @@ def main(argv=None) -> int:
     repo = sub.add_parser("repo")
     repo.add_argument("--ci", help="the command this repository uses for CI")
     repo.add_argument("--report", choices=["committed", "local"], help="where this repository keeps run reports")
+    repo.add_argument("--followup-days", type=int,
+                      help="days a safe follow-up stays in the inbox (at least 1)")
     c = sub.add_parser("create")
     c.add_argument("--slug", required=True)
     c.add_argument("--prompt-file", required=True)
@@ -7439,6 +7685,8 @@ def main(argv=None) -> int:
                     help="do not print the mechanical CHECK block")
     lg = sub.add_parser("log")
     lg.add_argument("--slug", required=True)
+    lg.add_argument("--from", action="append", default=[], dest="taken_from", metavar="SLUG:ROW",
+                    help="close this open follow-up as started as this slug")
     for col in ("phase", "decision", "why", "evidence", "result"):
         lg.add_argument(col)
     rb = sub.add_parser("review-brief")
