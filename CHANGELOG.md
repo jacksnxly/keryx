@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.11.1 — 2026-12-22
+
+- **`turn`:** a waiting command whose ticket file was removed draws a new one instead of waiting unseen, and free memory is checked before a place is locked, so a process frozen in between keeps no place.
+
 ## 1.11.0 — 2026-12-22
 
 - **`turn` has a queue.** A free place went to whichever waiting command looked first, so a production fix could wait behind extra work. Now the first to come is the first served, per kind. `--first`, for a production fix or a hotfix, goes before everything that waits and stops nothing that runs. A waiter that died is skipped at once, one that was stopped after a minute.

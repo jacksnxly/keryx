@@ -474,14 +474,10 @@ class Ticket:
 
 
 def try_place(directory: Path, kind: str, spec: Kind) -> tuple[tuple[int, int] | None, str]:
-    """A place, or what is missing."""
-    got = take_place(directory, kind, spec.places)
-    if got is None:
-        return None, "place"
-    if memory_ok(spec.min_free_mb):
-        return got, ""
-    release(got[0])
-    return None, "memory"
+    """A place, or what is missing. Memory first: nothing may take time between locking a place and using it."""
+    if not memory_ok(spec.min_free_mb):
+        return None, "memory"
+    return take_place(directory, kind, spec.places), "place"
 
 
 def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str | None) -> tuple[int, int]:
@@ -499,6 +495,9 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str 
                 with queue_lock(directory, kind, deadline + 1) as held:
                     if time.monotonic() > deadline + 1:  # looks far too late: the wait is over, free place or not
                         raise PlaceDenied(reason == "memory")
+                    if ticket is not None and not _still_there(ticket.fd, ticket.path):  # removed: nobody sees us wait
+                        release(ticket.fd)
+                        ticket = None
                     queue = [w for w in read_queue(directory, kind, sweep=True)
                              if ticket is None or w.number != ticket.number]
                     mine = (not req.first, ticket.number if ticket is not None else float("inf"))

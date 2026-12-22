@@ -309,6 +309,27 @@ class Queue(unittest.TestCase):
         up.unlink()
         self.assertEqual(waiter.wait(timeout=20), 0)
 
+    def test_a_waiter_whose_ticket_was_removed_draws_a_new_one(self):
+        _, up = self.hold("one", "holder")
+        waiter = self.wait("one", "a")
+        (self.places / "one.1.wait").unlink()
+        self.ticket("one", 1, label="b")  # somebody else has the number by now
+        self.until(lambda: self.tickets() == ["one.1.wait", "one.2.wait"], "it waits unseen")
+        self.assertIn("waiting one 2: a since", self.turn("status")[1])
+        (self.places / "one.1.wait").unlink()
+        up.unlink()
+        self.assertEqual(self.ran(waiter), ["a"])
+        self.assertEqual(self.tickets(), [])
+
+    def test_no_place_is_held_while_memory_is_checked(self):
+        self.places.mkdir()
+        def free(_):
+            self.assertFalse(turn.lock_is_held(self.places / "one.1.lock"), "frozen here it would keep the place")
+            return True
+        with mock.patch.object(turn, "memory_ok", free):
+            fd, _ = self.look()
+        turn.release(fd)
+
     def test_a_frozen_waiter_still_counts_for_its_label(self):
         for label in ("lane", "lane-b"):
             self.hold("heavy", label)
