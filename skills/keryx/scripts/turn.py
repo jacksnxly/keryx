@@ -25,9 +25,9 @@ import warnings
 
 
 USAGE = "keryx: usage: keryx.py turn KIND [--wait SECONDS] [--as LABEL] -- COMMAND"
-_KIND = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*\*")
-_LOCK_NAME = re.compile(r"(?P<kind>[A-Za-z0-9][A-Za-z0-9_-]*)\.(?P<n>[1-9][0-9]*)\.lock")
+_KIND = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\*")
+_LOCK_NAME = re.compile(r"(?P<kind>[A-Za-z0-9][A-Za-z0-9._-]*)\.(?P<n>[1-9][0-9]*)\.lock")
 _BUSY = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
 _OPEN_FLAGS = os.O_CLOEXEC if hasattr(os, "O_CLOEXEC") else 0
 _OPEN_FLAGS |= os.O_NOFOLLOW if hasattr(os, "O_NOFOLLOW") else 0
@@ -216,11 +216,15 @@ def locate_dir(turns: Turns, environ: dict[str, str]) -> Path:
     return Path(tempfile.gettempdir()) / f"keryx-turns-{os.getuid()}"
 
 
-def ensure_dir(path: Path) -> None:
-    """The directory is private: another user must not take or see these places."""
+def ensure_dir(path: Path, configured: bool) -> None:
+    """A directory made here is private. One the owner named keeps the permissions it has; the default one has a name
+    anybody can guess, so it must be this user's own."""
     try:
         path.mkdir(parents=True, mode=0o700, exist_ok=True)
-        os.chmod(path, 0o700)
+        if not configured:
+            if path.is_symlink() or path.stat().st_uid != os.getuid():
+                raise SettingsError(f"turns: {path} belongs to somebody else; set \"dir\"")
+            os.chmod(path, 0o700)
     except OSError as exc:
         raise SettingsError(f"turns: cannot create {path} ({exc})") from None
 
@@ -314,7 +318,8 @@ def wait_place(directory: Path, kind: str, spec: Kind, wait: float) -> tuple[int
         if now >= deadline:
             raise PlaceDenied(reason == "memory")
         if not announced:
-            print("waiting for a place", file=sys.stderr, flush=True)
+            print(f"keryx: waiting for {'free memory' if reason == 'memory' else f'a {kind} place'}",
+                  file=sys.stderr, flush=True)
             announced = True
         time.sleep(min(poll_interval(now - started), deadline - now))
 
@@ -323,9 +328,12 @@ def session_label() -> str:
     """The tmux window when this shell is inside tmux; otherwise the holder is unknown."""
     if not os.environ.get("TMUX"):
         return "unknown"
+    # Without a pane tmux answers for the window somebody is looking at, which is another session's.
+    pane = os.environ.get("TMUX_PANE")
+    target = ["-t", pane] if pane else []
     try:
         proc = subprocess.run(
-            ["tmux", "display-message", "-p", "#W"],
+            ["tmux", "display-message", "-p", *target, "#W"],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             text=True, timeout=2, check=False,
         )
@@ -449,7 +457,8 @@ def run(directory: Path, kind: str, spec: Kind, req: Request) -> int:
             except OSError:
                 pass
 
-    saved = {sig: signal.signal(sig, on_signal) for sig in _FORWARDED}
+    # A signal the caller already ignores (nohup) stays ignored, here and in the command.
+    saved = {sig: signal.signal(sig, on_signal) for sig in _FORWARDED if signal.getsignal(sig) != signal.SIG_IGN}
     fd: int | None = None
     info: Path | None = None
     try:
@@ -496,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.write(text)
             return 0
         spec = resolve(turns, req.kind)
-        ensure_dir(directory)
+        ensure_dir(directory, turns.directory is not None)
         return run(directory, req.kind, spec, req)
     except UseError as exc:
         print(exc, file=sys.stderr)
