@@ -62,6 +62,10 @@ Each login's reset credits show in `budget` as `credits` (available count) and `
 
 Use `keryx.py executors --slug <slug> --size <S|M|L>` with the optional `trial` config block (`name`, `arms`, `sizes`, `seed`, `until`) to put the run's assigned arm first when the trial covers that size and the arm is available. Each slug's `trial.json` records its assignment or exclusion, and later selections reuse an assigned arm while the trial name and arm still match.
 
+### When a plan ends
+
+`setup --ends RUNNER=DATE` saves that runner's plan end in `config.json` (a date alone means 23:59:59Z that day, a full `YYYY-MM-DDTHH:MM:SSZ` is kept as given, `RUNNER=none` clears it, and the flag repeats). From that moment the runner is left out wherever a usage limit would leave it out, and every message says `plan ended <time>`; `create` and `followup` refuse it and name the next rung. During the last 24 hours a round of that runner that ends ERROR records the plan as ended no matter what the round printed, and `wait` prints the next `create` after a local ERROR; a switch to a different worktree after ERROR or EXPIRED carries the uncommitted files along, while after CANCELLED or STALLED they stay in the old worktree.
+
 ### The plan that resets first
 
 A plan's unused quota lapses at its reset. When the owner turns on the reset order (`config.json` `"order": "resets"`), `keryx.py executors` lists first the executor whose plan resets soonest, then the next; executors without a reset date follow in the saved order, and a runner at its usage limit is still left out. Its stderr names each executor's next reset. Ask the owner for each plan's next reset in UTC and how often it repeats, and save it with `setup --order resets --reset <runner>=<date or time>/<month|week>` (no period for a one-off, `<runner>=none` to drop one); keryx rolls the dates forward itself. `--order ladder` turns it off and keeps the dates. The dates come from the owner, never from a provider. *(owner; evidence: on 2026-11-04 every round went to GLM, whose quota resets on 11-11, while Cursor's lapses on 11-06)*
@@ -74,6 +78,7 @@ A round that ends ERROR, EXPIRED or CANCELLED, a dispatch that fails, or a run t
 
 ```bash
 python3 "$SKILL_DIR/scripts/keryx.py" setup [--detect | --executors subagent,cli,glm]   # once per machine
+python3 "$SKILL_DIR/scripts/keryx.py" setup --ends cli=2026-12-23   # plan end; a date is 23:59:59Z, RUNNER=none clears
 python3 "$SKILL_DIR/scripts/keryx.py" setup --order resets --reset cli=2026-11-06/month   # soonest reset first; --order ladder = off
 python3 "$SKILL_DIR/scripts/keryx.py" executors [--after <runner>] [--mode <MODE> --size <S|M|L>]   # the ladder, or the next rung; the budget ranks it by cost
 python3 "$SKILL_DIR/scripts/keryx.py" preflight            # every FAIL blocks; it lists the models

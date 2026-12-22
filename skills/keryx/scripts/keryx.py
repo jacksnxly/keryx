@@ -3238,9 +3238,107 @@ def record_limit(environ: dict, runner: str, limit: dict, at: dt.datetime) -> st
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _valid_ends(value: object) -> dict[str, str]:
+    """Plan-end stamps worth reading. Anything else is no end, so one bad entry cannot drop a runner."""
+    if not isinstance(value, dict):
+        return {}
+    kept: dict[str, str] = {}
+    for name, stamp in value.items():
+        if (isinstance(name, str) and name and isinstance(stamp, str) and _parse_stamp(stamp) is not None
+                and not looks_secret(name) and not looks_secret(stamp)):
+            kept[name] = stamp
+    return kept
+
+
+def _read_plan_ends(environ: dict) -> dict[str, str]:
+    """`ends` from config.json. A missing file or a malformed entry is no end. Never raises."""
+    try:
+        data = json.loads(config_path(environ).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return _valid_ends(data.get("ends"))
+
+
+def _passed_plan_ends(environ: dict, at: dt.datetime) -> dict[str, str]:
+    """Runners whose plan end is at or before `at`. From that moment they are left out. Never raises."""
+    try:
+        moment = _as_utc(at)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return {}
+    found = {}
+    for name, stamp in _read_plan_ends(environ).items():
+        parsed = _parse_stamp(stamp)
+        if parsed is not None and parsed <= moment:
+            found[name] = stamp
+    return found
+
+
+# Far enough ahead that a plan retired on its last day stays out for good.
+PLAN_ENDED_UNTIL = "2099-12-31T00:00:00Z"
+
+
+def _recorded_plan_ends(environ: dict, at: dt.datetime) -> dict[str, str]:
+    """Runners a last-day failure already retired, while that record is still in force. Never raises."""
+    try:
+        moment = _as_utc(at)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return {}
+    found = {}
+    for name, entry in _read_limits(_limits_path(environ)).items():
+        if not isinstance(name, str) or not isinstance(entry, dict) or entry.get("kind") != "plan ended":
+            continue
+        until = entry.get("until")
+        parsed = _parse_stamp(until)
+        if parsed is not None and parsed > moment and isinstance(until, str):
+            found[name] = until
+    return found
+
+
+def _plan_ended_map(environ: dict, at: dt.datetime) -> dict[str, str]:
+    """The time to say in `plan ended`: the saved end once it has arrived, else an early retirement."""
+    found = _recorded_plan_ends(environ, at)
+    found.update(_passed_plan_ends(environ, at))
+    return found
+
+
+def _left_out_line(name: str, until: str, environ: dict, at: dt.datetime) -> str:
+    ended = _plan_ended_map(environ, at).get(name)
+    if ended:
+        return f"{name}: plan ended {ended}"
+    return f"{name}: usage limit until {until}; left out until then"
+
+
+def _on_plans_last_day(environ: dict, runner: str, at: dt.datetime) -> bool:
+    """True during the 24 hours up to and including the plan end. Earlier, and after it, false."""
+    if not isinstance(runner, str) or not runner:
+        return False
+    end = _parse_stamp(_read_plan_ends(environ).get(runner))
+    if end is None:
+        return False
+    try:
+        moment = _as_utc(at)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    return end - dt.timedelta(hours=24) <= moment <= end
+
+
+def _retire_ended_plan(environ: dict, runner: str, at: dt.datetime) -> None:
+    """On the plan's last day an ERROR retires the runner now, whatever the round's text said.
+    Never raises: the round has already ended."""
+    if not _on_plans_last_day(environ, runner, at):
+        return
+    try:
+        record_limit(environ, runner, {"kind": "plan ended", "resetsAt": PLAN_ENDED_UNTIL}, at)
+    except OSError:
+        pass
+
+
 def limited_runners(environ: dict, at: dt.datetime) -> dict[str, str]:
-    """Runners whose limit resets after `at`, mapped to that time. A missing, unreadable or
-    malformed file, or a malformed entry, is no limit — this never raises."""
+    """Runners left out at `at`: a usage limit that resets after `at`, or a plan end that has
+    arrived. A missing, unreadable or malformed file, or a malformed entry, is no limit — this
+    never raises. This is the one place a runner is left out."""
     try:
         moment = _as_utc(at)
     except (AttributeError, TypeError, ValueError, OverflowError):
@@ -3253,6 +3351,8 @@ def limited_runners(environ: dict, at: dt.datetime) -> dict[str, str]:
         parsed = _parse_stamp(until)
         if parsed is not None and parsed > moment:
             found[name] = until
+    for name, stamp in _passed_plan_ends(environ, moment).items():
+        found[name] = stamp
     return found
 
 
@@ -3288,9 +3388,12 @@ def _meter_shows_room(meter: object) -> bool:
 def drop_lifted_limit(config: dict, runner: str, environ: dict, at: dt.datetime) -> bool:
     """True when `runner`'s usage-limit record lifted early and is now dropped: the owner reset the login by hand, or a
     reset credit was spent, so a fresh reading of its meter shows room before the recorded time. A runner without a
-    record, one that is not a ChatGPT login, or a failed read keeps what is on record (False). The reading is always a
-    fresh one: the cached reading can be ten minutes old and taken before the reset."""
+    record, one that is not a ChatGPT login, or a failed read keeps what is on record (False). A plan that has ended
+    stays out: a meter that shows room does not clear it. The reading is always a fresh one: the cached reading can
+    be ten minutes old and taken before the reset."""
     if runner not in limited_runners(environ, at):
+        return False
+    if runner in _plan_ended_map(environ, at):
         return False
     provider = config.get("providers", {}).get(runner)
     if not provider or not is_login_provider(provider):
@@ -3305,8 +3408,16 @@ def drop_lifted_limit(config: dict, runner: str, environ: dict, at: dt.datetime)
     return True
 
 
-def _refuse_limited_runner(config: dict, runner: str, environ: dict) -> None:
+def _refuse_limited_runner(config: dict, runner: str, environ: dict, ignore_limit: bool = False) -> None:
+    """Refuse a runner whose plan has ended, and, unless `ignore_limit`, one at a usage limit.
+    A plan end is not a limit that lifted early, so --ignore-limit does not pass it."""
     at = dt.datetime.now(dt.timezone.utc)
+    ended = _plan_ended_map(environ, at).get(runner)
+    if ended:
+        next_rung = _executor_after(ordered_ladder(config, at), runner, environ, at)
+        raise LoopError(f"{runner}: plan ended {ended}; next rung: {next_rung}")
+    if ignore_limit:
+        return
     until = limited_runners(environ, at).get(runner)
     if until is None or drop_lifted_limit(config, runner, environ, at):
         return
@@ -3371,9 +3482,9 @@ def _refuse_parallel_cap(config: dict, runner: str, environ: dict) -> None:
 
 
 def _refuse_busy_runner(config: dict, runner: str, environ: dict, ignore_limit: bool) -> None:
+    _refuse_limited_runner(config, runner, environ, ignore_limit)
     if ignore_limit:
         return
-    _refuse_limited_runner(config, runner, environ)
     _refuse_parallel_cap(config, runner, environ)
 
 
@@ -3964,8 +4075,11 @@ def choose_executors(config: dict, environ: dict, at: dt.datetime, mode: str, si
     ladder = ordered_ladder(config, at)
     held = reserved(environ, at)
     limited = limited_runners(environ, at)
+    ended_plans = _plan_ended_map(environ, at)
     found = []
     for index, name in enumerate(ladder):
+        if name in ended_plans:
+            continue  # a plan end is not a stale meter reading: clearing the record would put the runner back
         meter = meters.get(name)
         metered = isinstance(meter, dict)
         if metered:
@@ -4769,6 +4883,34 @@ def _apply_reset(path: Path, resets: dict, text: str, providers=()) -> None:
     resets[runner] = spec
 
 
+def _end_stamp(text: str) -> str | None:
+    """YYYY-MM-DD is 23:59:59Z that day (the plan runs through the day); a full stamp is kept."""
+    parsed = _parse_next(text)
+    if parsed is None:
+        return None
+    if "T" not in text:
+        parsed = parsed.replace(hour=23, minute=59, second=59)
+    return _stamp(parsed)
+
+
+def _apply_end(path: Path, ends: dict, text: str, ladder: list) -> None:
+    """`RUNNER=DATE` saves that plan end; `RUNNER=none` clears it. RUNNER has to be in the saved
+    order: an end for a runner the ladder does not name would never be reached."""
+    if text.count("=") != 1:
+        raise LoopError(f"{path}: end must be RUNNER=DATE or RUNNER=YYYY-MM-DDTHH:MM:SSZ, not {text!r}")
+    runner, rest = (part.strip() for part in text.split("=", 1))
+    names = [name for name in ladder if isinstance(name, str)]
+    if runner not in names:
+        raise LoopError(f"{path}: {runner!r} is not in the saved order ({', '.join(names)})")
+    if rest == "none":
+        ends.pop(runner, None)
+        return
+    stamp = _end_stamp(rest)
+    if stamp is None:
+        raise LoopError(f"{path}: end for {runner} needs YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ")
+    ends[runner] = stamp
+
+
 def _print_setup(environ: dict) -> None:
     cfg = load_config(environ)
     print("\n".join(cfg["executors"]))
@@ -4778,6 +4920,8 @@ def _print_setup(environ: dict) -> None:
         every = spec.get("every") if isinstance(spec, dict) else None
         nxt = spec.get("next") if isinstance(spec, dict) else ""
         print(f"{name} {nxt}" + (f" {every}" if every else ""))
+    for name, stamp in _read_plan_ends(environ).items():
+        print(f"{name} ends {stamp}")
     research = cfg.get("research")
     if research:
         line = f"research: {research['agent']}"
@@ -4801,7 +4945,8 @@ def cmd_setup(args) -> int:
     environ = dict(os.environ)
     path = config_path(environ)
     reset_args = list(args.reset or [])
-    writing = bool(args.executors or args.order or reset_args or args.research is not None or args.budget)
+    end_args = list(args.ends or [])
+    writing = bool(args.executors or args.order or reset_args or end_args or args.research is not None or args.budget)
     if writing:
         data, broken = _setup_base(path, bool(args.executors))
         providers = data.get("providers")
@@ -4812,6 +4957,18 @@ def cmd_setup(args) -> int:
             data["order"] = args.order
         if args.budget:
             data["budget"] = args.budget == "on"
+        if end_args:
+            ladder = data.get("executors")
+            if not isinstance(ladder, list) or not all(isinstance(name, str) for name in ladder):
+                raise LoopError(f'{path}: "executors" must be a list of names')
+            ends = data.get("ends")
+            ends = dict(ends) if isinstance(ends, dict) else {}
+            for text in end_args:
+                _apply_end(path, ends, text, ladder)
+            if ends:
+                data["ends"] = ends
+            else:
+                data.pop("ends", None)
         if reset_args:
             current = data.get("resets", {})
             if not isinstance(current, dict):
@@ -5100,7 +5257,8 @@ def cmd_executors(args) -> int:
                 print(f"{name}: its usage limit on record lifted early (its meter shows room); back on the ladder",
                       file=sys.stderr)
     if args.after:
-        _resolve_runner(args.after, environ)  # a typo'd rung is an error, not the ladder's first rung
+        # A name outside the ladder starts at the first runner that is not left out. Resolving it
+        # first would refuse a rung this machine does not have, which is the usual reason to ask.
         print(_executor_after(ladder, args.after, environ, at))
         return 0
     if config.get("budget") and getattr(args, "mode", None):
@@ -5151,7 +5309,7 @@ def cmd_executors(args) -> int:
         limited = limited_runners(environ, at)
         for name in ladder:
             if name not in kept and name in limited:
-                print(f"{name}: usage limit until {limited[name]}; left out until then", file=sys.stderr)
+                print(_left_out_line(name, limited[name], environ, at), file=sys.stderr)
         for name in ladder:
             meter = meters.get(name)
             if name in kept or not isinstance(meter, dict):
@@ -5169,7 +5327,7 @@ def cmd_executors(args) -> int:
     limited = limited_runners(environ, at)
     for name in ladder:
         if name in limited:
-            print(f"{name}: usage limit until {limited[name]}; left out until then", file=sys.stderr)
+            print(_left_out_line(name, limited[name], environ, at), file=sys.stderr)
     available = available_ladder(ladder, environ, at)
     names = _trial_executor_order(available, config, args, at)
     print("\n".join(names) if names else "inline")
@@ -5279,6 +5437,7 @@ def _switch_plan(d: Path, slug: str, runner: str, escalate: bool = False) -> dic
         raise LoopError(f"{slug} already has an implementer; use `followup`, or pick a new slug")
     return {"start": _handover_commit(d, agent), "baseSha": agent["baseSha"], "baseRef": agent.get("baseRef"),
             "old": agent.get("runner", "cli"), "round": r.name, "status": status,
+            "workspace": agent.get("workspace"),
             "verb": "switch" if can_switch(status) else "escalate"}
 
 
@@ -5312,6 +5471,90 @@ def _reuse_worktree(wt: Path, branch: str, start: str) -> None:
         git("reset", "--hard", start, cwd=wt)
     else:
         git("worktree", "add", "-b", branch, str(wt), start)
+
+
+def _dirty_count(wt: Path) -> int:
+    """Changed, new and deleted files, not ignored ones. Status must not refresh the real index."""
+    if not wt.is_dir():
+        return 0
+    env = dict(os.environ)
+    env.pop("GIT_INDEX_FILE", None)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    out = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=wt, env=env, capture_output=True, text=True)
+    if out.returncode != 0:
+        return 0
+    return sum(1 for line in out.stdout.splitlines() if line.strip())
+
+
+def _uncommitted_patch(old: Path, against: str) -> bytes:
+    """A binary diff of `old`'s uncommitted files against `against`, built in a temporary index.
+    The worktree's own index and branch are not the ones written, so they stay as they are."""
+    with tempfile.TemporaryDirectory(prefix="keryx-index-") as folder:
+        env = dict(os.environ)
+        env["GIT_INDEX_FILE"] = str(Path(folder) / "index")
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", *args], cwd=old, env=env, capture_output=True)
+        if run("read-tree", against).returncode != 0 or run("add", "-A").returncode != 0:
+            return b""
+        tree = run("write-tree")
+        if tree.returncode != 0:
+            return b""
+        sha = tree.stdout.decode().strip()
+        diff_env = dict(os.environ)
+        diff_env.pop("GIT_INDEX_FILE", None)
+        diff_env["GIT_OPTIONAL_LOCKS"] = "0"
+        diff = subprocess.run(["git", "diff", "--binary", against, sha], cwd=old, env=diff_env, capture_output=True)
+        return diff.stdout if diff.returncode == 0 else b""
+
+
+def _apply_patch(new: Path, patch: bytes) -> bool:
+    if not patch.strip():
+        return False
+    env = dict(os.environ)
+    env.pop("GIT_INDEX_FILE", None)
+    check = subprocess.run(["git", "apply", "--binary", "--check"], cwd=new, env=env, input=patch, capture_output=True)
+    if check.returncode != 0:
+        return False
+    applied = subprocess.run(["git", "apply", "--binary"], cwd=new, env=env, input=patch, capture_output=True)
+    return applied.returncode == 0
+
+
+def _carry_switch(d: Path, plan: dict, new_wt: Path) -> None:
+    """After ERROR or EXPIRED, copy uncommitted files onto a different worktree. The old worktree,
+    its index and its branch stay as they were. A patch that does not apply still leaves the switch
+    in place and says where the files are. CANCELLED and STALLED carry nothing."""
+    old_raw = plan.get("workspace")
+    if not isinstance(old_raw, str) or not old_raw:
+        return
+    old = Path(old_raw)
+    try:
+        different = old.resolve() != new_wt.resolve()
+    except OSError:
+        different = str(old) != str(new_wt)
+    if not different or not old.is_dir():
+        return
+    status = plan.get("status")
+    count = _dirty_count(old)
+    if status in ("CANCELLED", "STALLED"):
+        if count:
+            print(f"{count} uncommitted files stay in {old_raw}")
+        return
+    if status not in ("ERROR", "EXPIRED") or count == 0:
+        return
+    try:
+        against = subprocess.run(["git", "rev-parse", "HEAD"], cwd=new_wt, capture_output=True, text=True)
+        ok = against.returncode == 0 and _apply_patch(new_wt, _uncommitted_patch(old, against.stdout.strip()))
+    except OSError:
+        ok = False
+    if ok:
+        print(f"carried   {count} uncommitted files")
+        append_log(d, "dispatch", f"carried {count} uncommitted files",
+                   "a failed round's uncommitted work goes with the next executor", old_raw, "carried")
+    else:
+        print(f"the patch did not apply; {count} uncommitted files stay in {old_raw}")
+        append_log(d, "dispatch", f"{count} uncommitted files stay in {old_raw}",
+                   "the patch did not apply", old_raw, "stayed")
 
 
 def keep_main_worktree_settings() -> None:
@@ -5427,6 +5670,7 @@ def cmd_create(args) -> int:
         if switch:
             # Everything that can fail has succeeded; only now does the loop change hands.
             _archive_switch(d, switch, runner)
+            _carry_switch(d, switch, wt)
         if sub:
             agent = {"slug": args.slug, "runner": "subagent", "workspace": str(wt), "branch": branch,
                      "baseSha": base_sha, "baseRef": (switch or {}).get("baseRef", args.ref),
@@ -5713,6 +5957,21 @@ def _wait_cli(d: Path, args) -> int:
     return 0 if outcome["status"] == "FINISHED" else (3 if timed_out else 2)
 
 
+def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.datetime) -> None:
+    """The next command after a local ERROR. Nothing when that rung is the coordinator."""
+    try:
+        nxt = _executor_after(ordered_ladder(load_config(environ), at), runner, environ, at)
+    except (LoopError, OSError, ValueError):
+        return
+    if nxt == "inline":
+        return
+    try:
+        slug = load_agent(d).get("slug") or d.name
+    except (OSError, ValueError):
+        slug = d.name
+    print(f"next      keryx.py create --slug {slug} --runner {nxt} --prompt-file {r / 'prompt.md'}")
+
+
 def _wait_local(d: Path, args) -> int:
     retries = max(0, args.rate_retries)
     while True:
@@ -5725,6 +5984,13 @@ def _wait_local(d: Path, args) -> int:
         if not (was_running and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0):
             if isinstance(limit, dict):
                 report_usage_limit(d, r, limit)
+            if run.get("status") == "ERROR":
+                runner = str(run.get("runner") or load_agent(d).get("runner") or "")
+                if runner:
+                    environ = dict(os.environ)
+                    at = dt.datetime.now(dt.timezone.utc)
+                    _retire_ended_plan(environ, runner, at)
+                    _print_next_create(d, r, runner, environ, at)
             if code == 0 and run.get("status") == "FINISHED" and not args.no_check:
                 mechanical_check(d, args.slug)
             return code
@@ -6677,6 +6943,13 @@ def cmd_mark(args) -> int:
     append_log(d, "review", f"round {r.name}: marked {args.status} by the coordinator",
                "the coordinator judged the round's report", str(r / "run.json"), args.status)
     environ = dict(os.environ)
+    if args.status == "ERROR":
+        try:
+            run = json.loads((r / "run.json").read_text())
+            runner = str(run.get("runner") or load_agent(d).get("runner") or "")
+            _retire_ended_plan(environ, runner, dt.datetime.now(dt.timezone.utc))
+        except (OSError, LoopError, ValueError):
+            pass
     if _budget_config(environ) is not None:
         try:
             run = json.loads((r / "run.json").read_text())
@@ -7556,6 +7829,9 @@ def main(argv=None) -> int:
     su.add_argument("--reset", action="append", default=None, metavar="RUNNER=WHEN[/EVERY]",
                     help="when RUNNER's plan resets (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, "
                          "optionally /month or /week); RUNNER=none clears it")
+    su.add_argument("--ends", action="append", default=None, metavar="RUNNER=DATE",
+                    help="when RUNNER's plan ends (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ); "
+                         "a date alone means 23:59:59Z that day; RUNNER=none clears it")
     su.add_argument("--detect", action="store_true", help="print one line per executor: can this machine run it?")
     su.add_argument("--research", metavar="AGENT|none",
                     help="save a research agent (codex), or none so the session researches itself")
