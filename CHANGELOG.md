@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.10.0 — 2026-12-22
+
+- **Follow-ups close, and the inbox is a list again.** One repository had 614 open `next` rows, only a handful of them repeats: nothing ever closed or aged a row. Now `log … --from SLUG:ROW` closes the follow-up a run starts from, `finish` closes every follow-up the run's intake names, and `answer --also ROW` gives several rows one answer. `log next` names open rows that read alike (`alike     SLUG row N: …`) and never refuses. `inbox` shows every question, every `ask` row and the newest 20 `start` rows (`--limit N`, 0 for all) and counts the rest: `start` rows marked safe and older than 14 days (`repo --followup-days N`), rows dated ahead, deferred minors (`--old` shows them). What waits for the owner, a risk or a price never ages out, and nothing is deleted. The 614 rows print as 52 lines.
+- **A plan that ends does not cost a round.** `setup --ends RUNNER=DATE` saves the day an executor's plan ends. From then on it is left out and refused with the next rung named, and on its last 24 hours any round of it that ends in ERROR retires it at once. `wait` prints the next `create` after an ERROR, and the replacement executor starts with the failed round's uncommitted files, which used to stay behind without a word. `--ends RUNNER=none` or a later date brings a renewed plan back.
+- **`keryx.py turn KIND -- COMMAND`** runs a command as soon as its kind has a free place on this machine (`"turns"` in `config.json`: places, free memory and niceness per kind), so sessions take turns with test suites, database reads and releases. `turn status` lists the holders. The places are plain `flock` files, so a shell script can share them.
+- **One reader for a brief's mode.** Most field briefs name it in the title (`# slice, round 01 (Mode: IMPLEMENT)`), which `outcomes`, the cost estimate and the trial read as no mode at all: 960 rounds of one week, 145 with the shared reader. First-pass rates change with it, so do not compare them with rates from before.
+- **A round killed with its whole process group has ended.** Without an exit code it stayed RUNNING, and only an ended round can change hands; now it is an ERROR, or finished when it had already reported.
+- A cloud round's branch is found when the API names the repository without `https://`, as its documentation shows it: `fetch` refused it.
+- The binary `._name` copies macOS leaves in a folder moved to another disk are no longer read as review rounds or locks: a moved run was refused its first review.
+- The executor's `PATH` uses the home folder the caller passes.
+
 ## 1.9.0 — 2026-11-18
 
 - **A Codex executor on a ChatGPT login.** A provider in `config.json` may name `"codexHome"` — a Codex home of its own where the owner ran `CODEX_HOME=<home> codex login` once — instead of `baseUrl` and `keyFile`. keryx owns that home's `config.toml` (marked on its first line; approvals off, the login kept in a file, plugins, apps and memories off, `CODEX_HOME` kept out of the executor's shells) and refuses `~/.codex`, a `config.toml` it did not write, and a non-empty folder without one; only `Logged in using ChatGPT` counts as a login. Two accounts are two providers, two rungs of the ladder. The plan's limit message ("You’ve hit your usage limit … try again at …", and a workspace without credit or at its spend cap) is read as a usage limit.

@@ -56,6 +56,8 @@ Usage (run from inside the target repository):
                     CANCELLED. A round whose mode is QA does not count against first-pass. Read-only.
                     --repo reads PATH/.keryx/runs and needs no git checkout; repeated, the counts add up.)
   keryx.py spend     [--root DIR]... [--since ISO] [--until ISO] [--json]
+  keryx.py turn      KIND [--wait SECONDS] [--as LABEL] -- COMMAND...
+                     (one shared place for KIND, then run COMMAND; `turn status` lists holders)
   keryx.py mark --slug S --status STATUS [--no-check]   (close a subagent round: FINISHED, ERROR, STALLED, CANCELLED)
   keryx.py models    [--runner cli|cloud|glm]
   keryx.py create    --slug S --prompt-file F [--runner cli|cloud|glm|subagent|<provider>] [--model ID] [--ref REF]
@@ -77,7 +79,8 @@ Usage (run from inside the target repository):
   keryx.py artifacts --slug S [--download]   (cloud)
   keryx.py usage     --slug S                (cloud)
   keryx.py archive   --slug S                (cloud)
-  keryx.py log       --slug S PHASE DECISION WHY EVIDENCE RESULT   (the coordinator's own row)
+  keryx.py log       --slug S PHASE DECISION WHY EVIDENCE RESULT [--from SLUG:ROW]
+                    (the coordinator's own row; --from closes that open follow-up as started as this slug)
   keryx.py review-brief --slug S [--base REF] [--head REF] [--risk] [--hotfix]   (write the fresh reviewer's brief;
                         print how to dispatch it)
   keryx.py report    --slug S [--head REF]   (draft docs/keryx/<date>-<slug>.md, the run report the coordinator fills in)
@@ -116,6 +119,7 @@ import os
 import re
 import secrets
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -437,12 +441,27 @@ def tsv_cell(value) -> str:
 
 def append_log(d: Path, phase: str, decision: str, why: str, evidence: str, result: str) -> None:
     """Append a row to <state>/decisions.tsv (columns: ts phase decision why evidence result)."""
+    append_log_rows(d, [(phase, decision, why, evidence, result)])
+
+
+def append_log_rows(d: Path, rows: list[tuple[str, str, str, str, str]]) -> None:
+    """Append rows in one write, all of them or none: what a full disk cut short is taken back. The log is locked
+    meanwhile, so that never takes back another session's row."""
     d.mkdir(parents=True, exist_ok=True)
-    log = d / "decisions.tsv"
-    with log.open("a") as fh:
-        if log.stat().st_size == 0:
-            fh.write("ts\tphase\tdecision\twhy\tevidence\tresult\n")
-        fh.write("\t".join(tsv_cell(c) for c in (now(), phase, decision, why, evidence, result)) + "\n")
+    text = "".join("\t".join(tsv_cell(c) for c in (now(), *row)) + "\n" for row in rows)
+    with (d / "decisions.tsv").open("ab", buffering=0) as fh:
+        with contextlib.suppress(ImportError):  # Unix only; the lock goes when the file closes
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        start = os.fstat(fh.fileno()).st_size
+        if start == 0:
+            text = "ts\tphase\tdecision\twhy\tevidence\tresult\n" + text
+        data = text.encode()
+        written = fh.write(data)
+        if written != len(data):
+            if os.fstat(fh.fileno()).st_size == start + written:  # without a lock, somebody's row may follow ours
+                os.ftruncate(fh.fileno(), start)
+            raise LoopError(f"could not write {d / 'decisions.tsv'}: the disk is full; nothing was logged")
 
 
 def rounds(d: Path) -> list[Path]:
@@ -457,8 +476,8 @@ def round_modes(d: Path) -> list[str | None]:
         except OSError:
             modes.append(None)
             continue
-        match = re.search(r"(?im)^Mode:\s*(\S+)", text)
-        modes.append(match.group(1).upper() if match else None)
+        mode = brief_mode(text)
+        modes.append(None if mode == "UNKNOWN" else mode)
     return modes
 
 
@@ -833,6 +852,12 @@ def qa_file(d: Path) -> Path:
 # dash or one or two hyphens, with optional spaces (`— P1 — 0.8`, `- P2 - .6`).
 FINDING_TAIL = re.compile(r"\s*(?:—|–|--|-)\s*(P[0-3])\s*(?:—|–|--|-)\s*(1(?:\.0+)?|0?\.\d+|0)\s*$")
 FINDING_HEADER = re.compile(r"^(Head|Reach|Spec|Findings|Tests):")
+
+
+def run_files(folder: Path, pattern: str) -> list[Path]:
+    """The folder's files that match, by name, without the binary `._name` copies macOS leaves beside each file
+    on another disk: a run that moved machines had one per findings file, each counted as a review round."""
+    return sorted(p for p in folder.glob(pattern) if not p.name.startswith("._"))
 
 
 def review_findings(text: str) -> dict:
@@ -1968,8 +1993,12 @@ def report_usage_limit(d: Path, r: Path, limit: dict) -> None:
     else:
         when = "reset time unknown"
     print(f"USAGE_LIMIT  {limit['kind']} limit; {when}")
-    print("      reset within ~45 min: wait, then followup on this slug (or create on it again if followup finds "
-          "no session); later: the next rung (keryx.py executors --after RUNNER; inline means you)")
+    ended = _plan_ended_map(environ, dt.datetime.now(dt.timezone.utc)).get(runner)
+    if ended:
+        print(f"      {runner}: plan ended {ended}; the reset does not bring it back, go to the next rung")
+    else:
+        print("      reset within ~45 min: wait, then followup on this slug (or create on it again if followup finds "
+              "no session); later: the next rung (keryx.py executors --after RUNNER; inline means you)")
     append_log(d, "dispatch", f"round {r.name}: usage limit ({limit['kind']})", "the executor reported its limit",
                f"{r / 'result.md'}", when)
     if isinstance(runner, str) and runner:
@@ -2779,6 +2808,211 @@ def _open_followups(rows: list[tuple[int, list[str]]]) -> list[tuple[int, list[s
             and number not in answered]
 
 
+def _followup_starts(grant: str, result: str) -> bool:
+    """The owner's followups grant: `safe` starts safe rows, `all` starts safe and risk. A price never starts."""
+    return (grant == "safe" and result == "safe") or (grant == "all" and result in {"safe", "risk"})
+
+
+_FROM_SPEC = re.compile(r"([a-z0-9][a-z0-9-]{0,60}):([1-9]\d*)")
+# An intake names a follow-up as `SLUG row N`, `SLUG:N` or `SLUG#N`. Part of a longer name, a path or a URL is not one.
+_INTAKE_REF = re.compile(r"(?<![\w./:#@=-])([a-z0-9][a-z0-9-]{0,60})(?: row |:|#)([1-9]\d*)(?![\w-]|\.\d)")
+_TEXT_DATE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
+_WORD = re.compile(r"[a-z0-9]{2,}")
+# Weighted overlap. In a repository with 614 open rows the reworded repeats scored 0.26 to 0.71, and below 0.25
+# nearly every pair was two different tasks. The hint never stops a row, so it leans towards naming one.
+ALIKE_MIN = 0.25
+DEFAULT_FOLLOWUP_DAYS = 14
+
+
+def _followups_lock() -> contextlib.AbstractContextManager:
+    """Held from the check that a follow-up is open until it is closed, so two sessions cannot both take it.
+    Without any run there is nothing to take, and nothing is created."""
+    runs = state_root()
+    try:
+        legacy = legacy_root().is_dir()
+    except LoopError:  # no repository here
+        legacy = False
+    if not runs.is_dir() and not legacy:
+        return contextlib.nullcontext()
+    ensure_ignored(runs.parent)
+    return _locked_file(runs.parent / "followups")
+
+
+def _named_open_followups(specs: list[str]) -> list[tuple[str, int]]:
+    """The open follow-ups `log --from` names. Every spec is checked before the caller writes anything."""
+    named = []
+    seen = set()
+    for spec in specs:
+        match = _FROM_SPEC.fullmatch(spec)
+        if match is None:
+            raise LoopError(f"--from {spec} must name an open follow-up as SLUG:ROW")
+        slug, row = match.group(1), int(match.group(2))
+        if (slug, row) in seen:
+            continue
+        seen.add((slug, row))
+        rows = read_log_rows(slug_dir(slug, must_exist=False))
+        if not any(number == row for number, _ in _open_followups(rows)):
+            raise LoopError(f"{slug} row {row} is not an open follow-up")
+        named.append((slug, row))
+    return named
+
+
+def _close_followup(slug: str, row: int, how: str) -> bool:
+    """Close one open follow-up and say so. A row that is not open is left as it is, and nothing is deleted."""
+    rows = read_log_rows(slug_dir(slug, must_exist=False))
+    if not any(number == row for number, _ in _open_followups(rows)):
+        return False
+    _append_owner_row(slug, "answer", f"row {row}: {how}", "-", "-", "closed")
+    print(f"closed    {slug} row {row}: {how}")
+    return True
+
+
+def _followups_named_in(text: str) -> list[tuple[str, int]]:
+    """The follow-ups of this repository a text names, each once, with the repository in front (as the inbox prints
+    them) or without."""
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://\S+", " ", text)
+    text = re.sub(rf"(?<![\w./:#@=-]){re.escape(main_worktree().name)}/", "", text)
+    return list(dict.fromkeys((m.group(1), int(m.group(2))) for m in _INTAKE_REF.finditer(text)))
+
+
+def _close_intake_followups(slug: str, rows: list[tuple[int, list[str]]]) -> None:
+    """When a run has finished, close the open follow-ups its intake rows name: in the task, the why or the evidence
+    (in the field logs half of them stand in the last two). Any other phase names nothing. An executor closes none."""
+    if os.environ.get("KERYX_EXECUTOR") == "1":
+        return
+    named = _followups_named_in("\n".join("\n".join(cells[2:5]) for _, cells in rows if cells[1] == "intake"))
+    if named:
+        with _followups_lock():
+            for source, row in named:
+                _close_followup(source, row, f"done in {slug}")
+
+
+def _word_set(text: str) -> set[str]:
+    return set(_WORD.findall(text.casefold()))
+
+
+def _alike_followups(text: str, skip: tuple[str, int]) -> list[tuple[str, int, str]]:
+    """Up to three open follow-ups in this repository whose rare words overlap `text`.
+
+    `skip` is the row just logged: it would match itself. Rarity is how few open follow-ups use a word,
+    so a word they all share barely counts. The row is still logged either way.
+    """
+    runs = state_root()
+    if not runs.is_dir():
+        return []
+    found = []
+    try:
+        folders = list(runs.iterdir())
+    except OSError:
+        return []
+    for folder in folders:
+        if not folder.is_dir():
+            continue
+        try:
+            rows = read_log_rows(folder)
+        except (OSError, ValueError):
+            continue
+        for number, cells in _open_followups(rows):
+            if (folder.name, number) == skip:
+                continue
+            found.append((folder.name, number, cells[2], _word_set(cells[2])))
+    if not found:
+        return []
+    df: dict[str, int] = {}
+    for _, _, _, words in found:
+        for word in words:
+            df[word] = df.get(word, 0) + 1
+    query = _word_set(text)
+
+    def weight(word: str) -> float:
+        seen = df.get(word, 0)
+        return 1.0 / seen if seen else 1.0
+
+    scored = []
+    for slug, row, body, words in found:
+        whole = query | words
+        total = sum(weight(word) for word in whole)
+        if total == 0:
+            continue
+        score = sum(weight(word) for word in query & words) / total
+        if score >= ALIKE_MIN:
+            scored.append((-score, slug, row, body))
+    scored.sort()
+    return [(slug, row, body) for _, slug, row, body in scored[:3]]
+
+
+def _dates_in(text: str) -> list[dt.date]:
+    found = []
+    for match in _TEXT_DATE.finditer(text):
+        try:
+            found.append(dt.datetime.strptime(match.group(1), "%Y-%m-%d").date())
+        except ValueError:
+            continue
+    return found
+
+
+def _followup_hold(cells: list[str], today: dt.date, days: int, now: dt.datetime, starts: bool) -> str | None:
+    """Why a follow-up leaves the inbox, or None when it stays. Nothing is deleted either way.
+
+    A risk, a price or a row the owner has to answer never ages out. A safe one that may start by itself does:
+    a date still ahead waits, and a date that has arrived since the row was written starts its age over. A deferred
+    minor waits with them.
+    """
+    if cells[2].casefold().startswith("minor (deferred") and cells[5] != "price":
+        return "deferred"
+    if cells[5] != "safe" or not starts:
+        return None
+    dates = _dates_in(cells[2])
+    if any(day > today for day in dates):
+        return "later"
+    moment = _parse_stamp(cells[0])
+    if moment is None:
+        return None
+    arrived = [day for day in dates if moment.date() < day <= today]
+    if arrived:
+        day = max(arrived)
+        moment = dt.datetime(day.year, day.month, day.day, tzinfo=dt.timezone.utc)
+    if now - moment > dt.timedelta(days=days):
+        return "older"
+    return None
+
+
+def _followup_days_for(runs: Path) -> int:
+    """How many days a safe follow-up stays in the inbox. A missing or unusable setting keeps the default."""
+    path = runs.parent / "config.json"
+    if not path.exists():
+        return DEFAULT_FOLLOWUP_DAYS
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return DEFAULT_FOLLOWUP_DAYS
+    if not isinstance(data, dict):
+        return DEFAULT_FOLLOWUP_DAYS
+    value = data.get("followupDays", DEFAULT_FOLLOWUP_DAYS)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return DEFAULT_FOLLOWUP_DAYS
+    return value
+
+
+def _inbox_tail(repository: str, days: int, counts: dict) -> str:
+    """One line for what this repository's inbox left out. Aged rows come back with `inbox --old`."""
+    parts = []
+    if counts["older"]:
+        unit = "day" if days == 1 else "days"
+        parts.append(f"{counts['older']} older than {days} {unit}")
+    if counts["later"]:
+        parts.append(f"{counts['later']} dated later")
+    if counts["deferred"]:
+        word = "minor" if counts["deferred"] == 1 else "minors"
+        parts.append(f"{counts['deferred']} deferred {word}")
+    if counts["more"]:
+        parts.append(f"{counts['more']} more")
+    line = f"{repository}  " + ", ".join(parts)
+    if counts["older"] or counts["later"] or counts["deferred"]:
+        line += " — inbox --old"
+    return line
+
+
 def _short_age(timestamp: str) -> str:
     try:
         moment = dt.datetime.strptime(timestamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
@@ -2815,9 +3049,16 @@ def _inbox_repositories(environ: dict, include_roots: bool) -> list[tuple[str, P
     return repositories
 
 
-def _print_inbox(environ: dict, include_roots: bool) -> None:
+def _print_inbox(environ: dict, include_roots: bool, limit: int = 20, show_old: bool = False) -> None:
+    """Every question and every ask row, plus the newest start rows. The rest is counted, never deleted."""
+    if limit < 0:
+        raise LoopError("--limit must be 0 (all) or more")
+    now = dt.datetime.now(dt.timezone.utc)
+    today = now.date()
     questions = []
-    followups = []
+    visible = []
+    tails = []
+    grants = {}
     for repository, runs in _inbox_repositories(environ, include_roots):
         if not runs.is_dir():
             continue
@@ -2825,6 +3066,11 @@ def _print_inbox(environ: dict, include_roots: bool) -> None:
             folders = list(runs.iterdir())
         except OSError:
             continue
+        days = _followup_days_for(runs)
+        grant = _grant_lookup(environ, "followups", repository)
+        grants[repository] = grant
+        counts = {"older": 0, "later": 0, "deferred": 0, "more": 0}
+        starts = []
         for folder in folders:
             if not folder.is_dir():
                 continue
@@ -2834,10 +3080,26 @@ def _print_inbox(environ: dict, include_roots: bool) -> None:
                 continue
             questions.extend((repository, folder.name, number, cells)
                              for number, cells in _open_questions(rows))
-            followups.extend((repository, folder.name, number, cells)
-                             for number, cells in _open_followups(rows))
+            for number, cells in _open_followups(rows):
+                item = (repository, folder.name, number, cells)
+                may_start = _followup_starts(grant, cells[5])
+                reason = _followup_hold(cells, today, days, now, may_start)
+                if reason is not None and not show_old:
+                    counts[reason] += 1
+                    continue
+                # An aged row brought back with --old stays outside the newest-start cap.
+                if reason is None and may_start:
+                    starts.append(item)
+                else:
+                    visible.append(item)
+        starts.sort(key=lambda item: (item[3][0], item[2]), reverse=True)  # newest first, so the cap keeps those
+        shown = starts if limit == 0 else starts[:limit]
+        counts["more"] = len(starts) - len(shown)
+        visible.extend(shown)
+        if any(counts.values()):
+            tails.append(_inbox_tail(repository, days, counts))
     questions.sort(key=lambda item: (item[3][0], item[0], item[1], item[2]))  # oldest first, whatever the listing's order
-    followups.sort(key=lambda item: (item[3][0], item[0], item[1], item[2]))
+    visible.sort(key=lambda item: (item[3][0], item[0], item[1], item[2]))
     for repository, slug, number, cells in questions:
         print(f"{repository}/{slug} row {number}  {_short_age(cells[0])}  {cells[2][len('owner: '):]}")
         if cells[4] not in {"", "-", "'-"}:
@@ -2845,13 +3107,12 @@ def _print_inbox(environ: dict, include_roots: bool) -> None:
                 print(f"    {option}")
         if cells[3] not in {"", "-", "'-"}:
             print(f"    blocks: {cells[3]}")
-    for repository, slug, number, cells in followups:
-        grant = _grant_lookup(environ, "followups", repository)
-        starts = ((grant == "safe" and cells[5] == "safe")
-                  or (grant == "all" and cells[5] in {"safe", "risk"}))
-        verdict = "start" if starts else "ask"
+    for repository, slug, number, cells in visible:
+        verdict = "start" if _followup_starts(grants[repository], cells[5]) else "ask"
         print(f"{verdict}  {repository}/{slug} row {number}  {cells[2]}")
-    if not questions and not followups:
+    for line in tails:
+        print(line)
+    if not questions and not visible and not tails:
         print("inbox empty")
 
 
@@ -2981,6 +3242,9 @@ def _store_limit(path: Path, runner: str, kind: str, until: str, at: dt.datetime
     existing = current.get(runner)
     moment = _as_utc(at)
     old_until = _parse_stamp(existing.get("until")) if existing else None
+    if (old_until is not None and old_until > moment and existing.get("kind") == "plan ended"
+            and kind != "plan ended"):
+        return None  # a limit resets, an ended plan does not
     new_until = _parse_stamp(until)
     if old_until is not None and old_until > moment and (new_until is None or new_until <= moment):
         return None
@@ -3020,9 +3284,110 @@ def record_limit(environ: dict, runner: str, limit: dict, at: dt.datetime) -> st
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
+def _valid_ends(value: object) -> dict[str, str]:
+    """Plan-end stamps worth reading. Anything else is no end, so one bad entry cannot drop a runner."""
+    if not isinstance(value, dict):
+        return {}
+    kept: dict[str, str] = {}
+    for name, stamp in value.items():
+        parsed = _parse_stamp(stamp)
+        if (isinstance(name, str) and name and parsed is not None and _stamp(parsed) == stamp
+                and not looks_secret(name) and not looks_secret(stamp)):
+            kept[name] = stamp
+    return kept
+
+
+def _read_plan_ends(environ: dict) -> dict[str, str]:
+    """`ends` from config.json. A missing file or a malformed entry is no end. Never raises."""
+    try:
+        data = json.loads(config_path(environ).read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return _valid_ends(data.get("ends"))
+
+
+def _passed_plan_ends(environ: dict, at: dt.datetime) -> dict[str, str]:
+    """Runners whose plan end is at or before `at`. From that moment they are left out. Never raises."""
+    try:
+        moment = _as_utc(at)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return {}
+    found = {}
+    for name, stamp in _read_plan_ends(environ).items():
+        parsed = _parse_stamp(stamp)
+        if parsed is not None and parsed <= moment:
+            found[name] = stamp
+    return found
+
+
+# Far enough ahead that a plan retired on its last day stays out for good.
+PLAN_ENDED_UNTIL = "2099-12-31T00:00:00Z"
+
+
+def _recorded_plan_ends(environ: dict, at: dt.datetime) -> dict[str, str]:
+    """Runners a last-day failure already retired, mapped to when that was recorded, while the record is in force.
+    Never raises."""
+    try:
+        moment = _as_utc(at)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return {}
+    found = {}
+    for name, entry in _read_limits(_limits_path(environ)).items():
+        if not isinstance(name, str) or not isinstance(entry, dict) or entry.get("kind") != "plan ended":
+            continue
+        until = entry.get("until")
+        parsed = _parse_stamp(until)
+        if parsed is not None and parsed > moment and isinstance(until, str):
+            seen = entry.get("recorded")
+            found[name] = seen if _parse_stamp(seen) else until
+    return found
+
+
+def _plan_ended_map(environ: dict, at: dt.datetime) -> dict[str, str]:
+    """The time to say in `plan ended`: the saved end once it has arrived, else an early retirement."""
+    found = _recorded_plan_ends(environ, at)
+    found.update(_passed_plan_ends(environ, at))
+    return found
+
+
+def _left_out_line(name: str, until: str, environ: dict, at: dt.datetime) -> str:
+    ended = _plan_ended_map(environ, at).get(name)
+    if ended:
+        return f"{name}: plan ended {ended}"
+    return f"{name}: usage limit until {until}; left out until then"
+
+
+def _on_plans_last_day(environ: dict, runner: str, at: dt.datetime) -> bool:
+    """True during the 24 hours up to and including the plan end. Earlier, and after it, false."""
+    if not isinstance(runner, str) or not runner:
+        return False
+    end = _parse_stamp(_read_plan_ends(environ).get(runner))
+    if end is None:
+        return False
+    try:
+        moment = _as_utc(at)
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return False
+    return end - dt.timedelta(hours=24) <= moment <= end
+
+
+def _retire_ended_plan(environ: dict, runner: str, at: dt.datetime) -> None:
+    """A round that ended ERROR at `at`, on the plan's last day, retires the runner now, whatever its text said.
+    `at` is when the round failed, not when somebody read it. Never raises: the round has already ended."""
+    if not _on_plans_last_day(environ, runner, at):
+        return
+    try:
+        record_limit(environ, runner, {"kind": "plan ended", "resetsAt": PLAN_ENDED_UNTIL}, at)
+    except OSError:
+        pass
+
+
 def limited_runners(environ: dict, at: dt.datetime) -> dict[str, str]:
-    """Runners whose limit resets after `at`, mapped to that time. A missing, unreadable or
-    malformed file, or a malformed entry, is no limit — this never raises."""
+    """Runners left out at `at`: a usage limit that resets after `at`, or a plan end that has
+    arrived. A missing, unreadable or malformed file, or a malformed entry, is no limit — this
+    never raises. This is the one place a runner is left out."""
     try:
         moment = _as_utc(at)
     except (AttributeError, TypeError, ValueError, OverflowError):
@@ -3035,6 +3400,8 @@ def limited_runners(environ: dict, at: dt.datetime) -> dict[str, str]:
         parsed = _parse_stamp(until)
         if parsed is not None and parsed > moment:
             found[name] = until
+    for name, stamp in _passed_plan_ends(environ, moment).items():
+        found[name] = stamp
     return found
 
 
@@ -3070,9 +3437,12 @@ def _meter_shows_room(meter: object) -> bool:
 def drop_lifted_limit(config: dict, runner: str, environ: dict, at: dt.datetime) -> bool:
     """True when `runner`'s usage-limit record lifted early and is now dropped: the owner reset the login by hand, or a
     reset credit was spent, so a fresh reading of its meter shows room before the recorded time. A runner without a
-    record, one that is not a ChatGPT login, or a failed read keeps what is on record (False). The reading is always a
-    fresh one: the cached reading can be ten minutes old and taken before the reset."""
+    record, one that is not a ChatGPT login, or a failed read keeps what is on record (False). A plan that has ended
+    stays out: a meter that shows room does not clear it. The reading is always a fresh one: the cached reading can
+    be ten minutes old and taken before the reset."""
     if runner not in limited_runners(environ, at):
+        return False
+    if runner in _plan_ended_map(environ, at):
         return False
     provider = config.get("providers", {}).get(runner)
     if not provider or not is_login_provider(provider):
@@ -3087,8 +3457,16 @@ def drop_lifted_limit(config: dict, runner: str, environ: dict, at: dt.datetime)
     return True
 
 
-def _refuse_limited_runner(config: dict, runner: str, environ: dict) -> None:
+def _refuse_limited_runner(config: dict, runner: str, environ: dict, ignore_limit: bool = False) -> None:
+    """Refuse a runner whose plan has ended, and, unless `ignore_limit`, one at a usage limit.
+    A plan end is not a limit that lifted early, so --ignore-limit does not pass it."""
     at = dt.datetime.now(dt.timezone.utc)
+    ended = _plan_ended_map(environ, at).get(runner)
+    if ended:
+        next_rung = _executor_after(ordered_ladder(config, at), runner, environ, at)
+        raise LoopError(f"{runner}: plan ended {ended}; next rung: {next_rung}")
+    if ignore_limit:
+        return
     until = limited_runners(environ, at).get(runner)
     if until is None or drop_lifted_limit(config, runner, environ, at):
         return
@@ -3153,9 +3531,9 @@ def _refuse_parallel_cap(config: dict, runner: str, environ: dict) -> None:
 
 
 def _refuse_busy_runner(config: dict, runner: str, environ: dict, ignore_limit: bool) -> None:
+    _refuse_limited_runner(config, runner, environ, ignore_limit)
     if ignore_limit:
         return
-    _refuse_limited_runner(config, runner, environ)
     _refuse_parallel_cap(config, runner, environ)
 
 
@@ -3481,13 +3859,34 @@ def round_cost(before: dict | None, after: dict | None, events: list[dict], minu
     return {"windows": windows, "tokens": tokens, "minutes": minutes}
 
 
+_MODE_WORD = r"(?:TESTS(?:[- ]ONLY)?|IMPLEMENT|FIX|QA|PLAN)\b"
+_MODE_LINE = re.compile(r"mode:\s*(\S.*)", re.I)
+_MODE_INLINE = re.compile(rf"\bMode[:\s]\s*({_MODE_WORD}.*)")
+_MODE_TITLE = re.compile(rf"[,(]\s*({_MODE_WORD}.*)")
+
+
+def mode_text(text: str) -> str:
+    """A brief's mode with the rest of its line, "" when it names none. A line that starts with `Mode:` wins; then
+    `Mode` and a known mode anywhere in a line; then a title that has one after a comma or a bracket ("# …, IMPLEMENT"). The one reader
+    for the cost ledger and the outcomes (seen 2026-12-17: two readers disagreed and 303 rounds of a day had no mode)."""
+    lines = [line.strip().replace("**", "") for line in text.splitlines()]
+    title = None
+    found = (next((m for line in lines if (m := _MODE_LINE.match(line))), None)
+             or next((m for line in lines if (m := _MODE_INLINE.search(line))), None)
+             or (title := next((m for line in lines[:1] if line.startswith("#") and (m := _MODE_TITLE.search(line))),
+                               None)))
+    if found is None:
+        return ""
+    mode = found.group(1).strip()
+    if found is title and "(" not in mode.split(")", 1)[0]:
+        mode = mode.split(")", 1)[0]  # `# Brief 02 (QA): verify FIX` says QA; the rest is the title
+    return mode[:-1] if mode.endswith(")") and mode.count(")") > mode.count("(") else mode
+
+
 def brief_mode(text: str) -> str:
-    """The first word after `Mode` on the first line that has it, upper-cased; UNKNOWN when there is none."""
-    for line in text.splitlines():
-        match = re.search(r"\bMode[:\s]+([A-Za-z][\w-]*)", line)
-        if match:
-            return match.group(1).upper()
-    return "UNKNOWN"
+    """The first word of the brief's mode, upper-cased; UNKNOWN when there is none."""
+    match = re.match(r"[A-Za-z][\w-]*", mode_text(text))
+    return match.group(0).upper() if match else "UNKNOWN"
 
 
 def _costs_path(environ: dict) -> Path:
@@ -3568,13 +3967,14 @@ class _locked_file:
         return False
 
 
-def clear_limit(environ: dict, runner: str) -> None:
-    """Drop `runner`'s record from limits.json, locked and written like record_limit. Never raises."""
+def clear_limit(environ: dict, runner: str, plan_ended: bool = False) -> None:
+    """Drop `runner`'s record from limits.json, locked and written like record_limit. Never raises.
+    A plan that ended stays on record unless `plan_ended`: another session may have written it a moment ago."""
     path = _limits_path(environ)
     try:
         with _locked_file(path):
             current = _saved_limits(path)
-            if runner in current:
+            if runner in current and (plan_ended or current[runner].get("kind") != "plan ended"):
                 del current[runner]
                 _write_limits(path, current)
     except OSError:
@@ -3729,8 +4129,11 @@ def choose_executors(config: dict, environ: dict, at: dt.datetime, mode: str, si
     ladder = ordered_ladder(config, at)
     held = reserved(environ, at)
     limited = limited_runners(environ, at)
+    ended_plans = _plan_ended_map(environ, at)
     found = []
     for index, name in enumerate(ladder):
+        if name in ended_plans:
+            continue  # a plan end is not a stale meter reading: clearing the record would put the runner back
         meter = meters.get(name)
         metered = isinstance(meter, dict)
         if metered:
@@ -4534,6 +4937,34 @@ def _apply_reset(path: Path, resets: dict, text: str, providers=()) -> None:
     resets[runner] = spec
 
 
+def _end_stamp(text: str) -> str | None:
+    """YYYY-MM-DD is 23:59:59Z that day (the plan runs through the day); a full stamp is kept."""
+    parsed = _parse_next(text)
+    if parsed is None:
+        return None
+    if "T" not in text:
+        parsed = parsed.replace(hour=23, minute=59, second=59)
+    return _stamp(parsed)
+
+
+def _apply_end(path: Path, ends: dict, text: str, ladder: list) -> None:
+    """`RUNNER=DATE` saves that plan end; `RUNNER=none` clears it. RUNNER has to be in the saved
+    order: an end for a runner the ladder does not name would never be reached."""
+    if text.count("=") != 1:
+        raise LoopError(f"{path}: end must be RUNNER=DATE or RUNNER=YYYY-MM-DDTHH:MM:SSZ, not {text!r}")
+    runner, rest = (part.strip() for part in text.split("=", 1))
+    names = [name for name in ladder if isinstance(name, str)]
+    if runner not in names:
+        raise LoopError(f"{path}: {runner!r} is not in the saved order ({', '.join(names)})")
+    if rest == "none":
+        ends.pop(runner, None)
+        return
+    stamp = _end_stamp(rest)
+    if stamp is None:
+        raise LoopError(f"{path}: end for {runner} needs YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ")
+    ends[runner] = stamp
+
+
 def _print_setup(environ: dict) -> None:
     cfg = load_config(environ)
     print("\n".join(cfg["executors"]))
@@ -4543,6 +4974,8 @@ def _print_setup(environ: dict) -> None:
         every = spec.get("every") if isinstance(spec, dict) else None
         nxt = spec.get("next") if isinstance(spec, dict) else ""
         print(f"{name} {nxt}" + (f" {every}" if every else ""))
+    for name, stamp in _read_plan_ends(environ).items():
+        print(f"{name} ends {stamp}")
     research = cfg.get("research")
     if research:
         line = f"research: {research['agent']}"
@@ -4566,7 +4999,8 @@ def cmd_setup(args) -> int:
     environ = dict(os.environ)
     path = config_path(environ)
     reset_args = list(args.reset or [])
-    writing = bool(args.executors or args.order or reset_args or args.research is not None or args.budget)
+    end_args = list(args.ends or [])
+    writing = bool(args.executors or args.order or reset_args or end_args or args.research is not None or args.budget)
     if writing:
         data, broken = _setup_base(path, bool(args.executors))
         providers = data.get("providers")
@@ -4577,6 +5011,18 @@ def cmd_setup(args) -> int:
             data["order"] = args.order
         if args.budget:
             data["budget"] = args.budget == "on"
+        if end_args:
+            ladder = data.get("executors")
+            if not isinstance(ladder, list) or not all(isinstance(name, str) for name in ladder):
+                raise LoopError(f'{path}: "executors" must be a list of names')
+            ends = data.get("ends")
+            ends = dict(ends) if isinstance(ends, dict) else {}
+            for text in end_args:
+                _apply_end(path, ends, text, ladder)
+            if ends:
+                data["ends"] = ends
+            else:
+                data.pop("ends", None)
         if reset_args:
             current = data.get("resets", {})
             if not isinstance(current, dict):
@@ -4597,6 +5043,11 @@ def cmd_setup(args) -> int:
             os.replace(path, kept)
             print(f"keryx: {path} {broken}; kept it as {kept} and started a new one", file=sys.stderr)
         save_json(path, data)
+        # The owner's word on a plan replaces what its last day recorded; a usage limit stays on record.
+        recorded = _recorded_plan_ends(environ, dt.datetime.now(dt.timezone.utc)) if end_args else {}
+        for text in end_args:
+            if text.split("=", 1)[0].strip() in recorded:
+                clear_limit(environ, text.split("=", 1)[0].strip(), plan_ended=True)
         print(path)
     if args.detect:
         _detect_executors()
@@ -4872,10 +5323,11 @@ def cmd_executors(args) -> int:
         meters = codex_meters(config, environ, at, max_age=0)
         ranked = choose_executors(config, environ, at, brief_mode("Mode: " + args.mode), args.size, meters, cost_samples(environ))
         if not any(item["fits"] is True for item in ranked):
+            ended_plans = _plan_ended_map(environ, at)
             for name in ladder:
                 provider = config.get("providers", {}).get(name)
-                if not provider or not is_login_provider(provider):
-                    continue
+                if name in ended_plans or not provider or not is_login_provider(provider):
+                    continue  # a credit frees a window, never a plan that has ended
                 spend = credit_to_spend(meters.get(name), at, True)
                 if spend is None:
                     continue
@@ -4916,7 +5368,7 @@ def cmd_executors(args) -> int:
         limited = limited_runners(environ, at)
         for name in ladder:
             if name not in kept and name in limited:
-                print(f"{name}: usage limit until {limited[name]}; left out until then", file=sys.stderr)
+                print(_left_out_line(name, limited[name], environ, at), file=sys.stderr)
         for name in ladder:
             meter = meters.get(name)
             if name in kept or not isinstance(meter, dict):
@@ -4934,7 +5386,7 @@ def cmd_executors(args) -> int:
     limited = limited_runners(environ, at)
     for name in ladder:
         if name in limited:
-            print(f"{name}: usage limit until {limited[name]}; left out until then", file=sys.stderr)
+            print(_left_out_line(name, limited[name], environ, at), file=sys.stderr)
     available = available_ladder(ladder, environ, at)
     names = _trial_executor_order(available, config, args, at)
     print("\n".join(names) if names else "inline")
@@ -5044,6 +5496,7 @@ def _switch_plan(d: Path, slug: str, runner: str, escalate: bool = False) -> dic
         raise LoopError(f"{slug} already has an implementer; use `followup`, or pick a new slug")
     return {"start": _handover_commit(d, agent), "baseSha": agent["baseSha"], "baseRef": agent.get("baseRef"),
             "old": agent.get("runner", "cli"), "round": r.name, "status": status,
+            "workspace": agent.get("workspace"),
             "verb": "switch" if can_switch(status) else "escalate"}
 
 
@@ -5077,6 +5530,90 @@ def _reuse_worktree(wt: Path, branch: str, start: str) -> None:
         git("reset", "--hard", start, cwd=wt)
     else:
         git("worktree", "add", "-b", branch, str(wt), start)
+
+
+def _dirty_count(wt: Path) -> int | None:
+    """Changed, new and deleted files, not ignored ones; None when git cannot say. Status must not refresh the
+    real index."""
+    if not wt.is_dir():
+        return 0
+    env = dict(os.environ)
+    env.pop("GIT_INDEX_FILE", None)
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    out = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=wt, env=env, capture_output=True, text=True)
+    if out.returncode != 0:
+        return None
+    return sum(1 for line in out.stdout.splitlines() if line.strip())
+
+
+def _uncommitted_patch(old: Path) -> bytes:
+    """A binary diff of `old`'s uncommitted files against its own head, built in a temporary index: against any other
+    commit it would also undo what that commit has and `old` has not. The worktree's own index and branch are not
+    the ones written, so they stay as they are. Git's settings for people (colours, prefixes) do not shape it."""
+    with tempfile.TemporaryDirectory(prefix="keryx-index-") as folder:
+        env = dict(os.environ)
+        env["GIT_INDEX_FILE"] = str(Path(folder) / "index")
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["git", *args], cwd=old, env=env, capture_output=True)
+        if run("read-tree", "HEAD").returncode != 0 or run("add", "-A").returncode != 0:
+            return b""
+        tree = run("write-tree")
+        if tree.returncode != 0:
+            return b""
+        diff = run("diff-tree", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+                   "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", tree.stdout.decode().strip())
+        return diff.stdout if diff.returncode == 0 else b""
+
+
+def _apply_patch(new: Path, patch: bytes) -> bool:
+    """All of the patch or none of it, byte for byte whatever git's whitespace settings are."""
+    if not patch.strip():
+        return False
+    env = dict(os.environ)
+    env.pop("GIT_INDEX_FILE", None)
+    applied = subprocess.run(["git", "-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--whitespace=nowarn"],
+                             cwd=new, env=env, input=patch, capture_output=True)
+    return applied.returncode == 0
+
+
+def _carry_switch(d: Path, plan: dict, new_wt: Path) -> None:
+    """After ERROR or EXPIRED, copy uncommitted files onto a different worktree. The old worktree,
+    its index and its branch stay as they were. A patch that does not apply still leaves the switch
+    in place and says where the files are. CANCELLED and STALLED carry nothing."""
+    old_raw = plan.get("workspace")
+    if not isinstance(old_raw, str) or not old_raw:
+        return
+    old = Path(old_raw)
+    try:
+        different = old.resolve() != new_wt.resolve()
+    except OSError:
+        different = str(old) != str(new_wt)
+    if not different or not old.is_dir():
+        return
+    status = plan.get("status")
+    count = _dirty_count(old)
+    if count is None:
+        print(f"could not read the state of {old_raw}: look there for uncommitted files before you go on")
+        return
+    if status in ("CANCELLED", "STALLED"):
+        if count:
+            print(f"{count} uncommitted files stay in {old_raw}")
+        return
+    if status not in ("ERROR", "EXPIRED") or count == 0:
+        return
+    try:
+        ok = _apply_patch(new_wt, _uncommitted_patch(old))
+    except OSError:
+        ok = False
+    if ok:
+        print(f"carried   {count} uncommitted files")
+        append_log(d, "dispatch", f"carried {count} uncommitted files",
+                   "a failed round's uncommitted work goes with the next executor", old_raw, "carried")
+    else:
+        print(f"the patch did not apply; {count} uncommitted files stay in {old_raw}")
+        append_log(d, "dispatch", f"{count} uncommitted files stay in {old_raw}",
+                   "the patch did not apply", old_raw, "stayed")
 
 
 def keep_main_worktree_settings() -> None:
@@ -5192,6 +5729,7 @@ def cmd_create(args) -> int:
         if switch:
             # Everything that can fail has succeeded; only now does the loop change hands.
             _archive_switch(d, switch, runner)
+            _carry_switch(d, switch, wt)
         if sub:
             agent = {"slug": args.slug, "runner": "subagent", "workspace": str(wt), "branch": branch,
                      "baseSha": base_sha, "baseRef": (switch or {}).get("baseRef", args.ref),
@@ -5416,12 +5954,22 @@ def _wait_cli(d: Path, args) -> int:
     elif timed_out:
         code = -15
     events_all = read_events(events_path)
-    if lingered:  # it finished; only its exit was missing
+    # Killed with its whole process group (out of memory, a reboot), a round leaves no exit code: it has ended.
+    died = code is None and not (lingered or is_stalled or stopped_own_sandbox or exit_file.exists())
+    if lingered or (died and result_at is not None):  # it finished; only its exit was missing
         last = next((e for e in reversed(events_all) if e.get("type") in result_types), {})
         code = (0 if last.get("type") != "turn.failed" and not last.get("is_error") else 1) if codex \
             else (0 if not last.get("is_error") else 1)
+    # A round `cancel` or an earlier wait stopped stays stopped, unless it had finished after all.
+    stopped = json.loads((r / "run.json").read_text())
     outcome = (vibe_outcome(events_all, code, _read_vibe_export(r)) if vibe
                else codex_outcome(events_all, code) if codex else cli_outcome(events_all, code))
+    if died and outcome["status"] == "RUNNING":
+        outcome["status"] = "ERROR"
+    if stopped.get("stopRequested"):
+        stopped["status"] = "CANCELLED"
+    if stopped.get("status") in ("CANCELLED", "STALLED") and outcome["status"] != "FINISHED":
+        outcome["status"] = stopped["status"]
     if timed_out:
         outcome["status"] = "CANCELLED"
     if is_stalled:
@@ -5455,7 +6003,7 @@ def _wait_cli(d: Path, args) -> int:
     if stderr:
         print("stderr: " + stderr[-800:])
     why = (f"{stop_reason}; stopped with everything it started (processes.txt)" if stop_reason
-           else "the CLI process ended")
+           else "the CLI process was killed and left no exit code" if died else "the CLI process ended")
     append_log(d, "dispatch", f"run {r.name}: ended", why, f"exit {outcome['exit']}, {r / 'result.md'}",
                f"{outcome['status']} in {outcome['durationMs']} ms")
     print(f"run {r.name} {outcome['status']} (exit {outcome['exit']}); result saved to {r / 'result.md'}")
@@ -5478,18 +6026,61 @@ def _wait_cli(d: Path, args) -> int:
     return 0 if outcome["status"] == "FINISHED" else (3 if timed_out else 2)
 
 
+def _round_ended_at(r: Path, seen_alive: bool) -> dt.datetime:
+    """When a local round ended: its exit code's time. One that was killed without: now when this wait still saw
+    it alive, else its last event."""
+    for name in ("exit.code",) if seen_alive else ("exit.code", "events.ndjson"):
+        with contextlib.suppress(OSError):
+            return dt.datetime.fromtimestamp((r / name).stat().st_mtime, dt.timezone.utc)
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def _cloud_ended_at(run: dict) -> dt.datetime | None:
+    """When a cloud run ended: the API gives its creation and its wall-clock duration. None when it does not."""
+    try:
+        made = dt.datetime.fromisoformat(run["createdAt"].replace("Z", "+00:00"))
+        return _as_utc(made + dt.timedelta(milliseconds=run["durationMs"]))
+    except (KeyError, AttributeError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.datetime, first: str = "") -> None:
+    """The next command after an ERROR. Nothing when that rung is the coordinator."""
+    try:
+        nxt = _executor_after(ordered_ladder(load_config(environ), at), runner, environ, at)
+    except (LoopError, OSError, ValueError):
+        return
+    if nxt == "inline":
+        return
+    try:
+        slug = load_agent(d).get("slug") or d.name
+    except (OSError, ValueError):
+        slug = d.name
+    print(f"next      {first}keryx.py create --slug {slug} --runner {nxt} --prompt-file {shlex.quote(str(r / 'prompt.md'))}")
+
+
 def _wait_local(d: Path, args) -> int:
     retries = max(0, args.rate_retries)
     while True:
         initial_run = json.loads((current_round(d) / "run.json").read_text())
         was_running = initial_run.get("status") == "RUNNING"
+        seen_alive = was_running and pid_alive(initial_run["pid"])
         code = _wait_cli(d, args)
         r = current_round(d)
         run = json.loads((r / "run.json").read_text())
         limit = run.get("usageLimit")
-        if not (was_running and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0):
+        environ = dict(os.environ)
+        at = dt.datetime.now(dt.timezone.utc)
+        runner = str(run.get("runner") or load_agent(d).get("runner") or "")
+        failed_now = was_running and run.get("status") == "ERROR"
+        if run.get("status") == "ERROR":
+            _retire_ended_plan(environ, runner, _round_ended_at(r, seen_alive))
+        if not (failed_now and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0
+                and runner not in _plan_ended_map(environ, at)):
             if isinstance(limit, dict):
                 report_usage_limit(d, r, limit)
+            if run.get("status") == "ERROR" and runner:
+                _print_next_create(d, r, runner, environ, at)
             if code == 0 and run.get("status") == "FINISHED" and not args.no_check:
                 mechanical_check(d, args.slug)
             return code
@@ -5519,6 +6110,7 @@ def cmd_wait(args) -> int:
     r = current_round(d)
     run = json.loads((r / "run.json").read_text())
     run_id, agent_id = run["id"], agent["agentId"]
+    was_running = run.get("status") not in TERMINAL_RUN_STATES
     deadline = time.monotonic() + args.timeout
     last_id = None
     final = None
@@ -5571,6 +6163,15 @@ def cmd_wait(args) -> int:
     append_log(d, "dispatch", f"run {r.name}: run ended", "terminal run state",
                f"run {run_id}, {r / 'result.md'}", f"{status} in {run.get('durationMs')} ms")
     print(f"run {run_id} {status}; result saved to {r / 'result.md'}")
+    if status == "ERROR":
+        environ = dict(os.environ)
+        at = dt.datetime.now(dt.timezone.utc)
+        runner = str(agent.get("runner") or "cloud")
+        ended = _cloud_ended_at(run) or (at if was_running else None)
+        if ended:
+            _retire_ended_plan(environ, runner, ended)
+        pushed = (run.get("git") or {}).get("branches")  # `create` starts from the head that `fetch` records
+        _print_next_create(d, r, runner, environ, at, f"keryx.py fetch --slug {args.slug} && " if pushed else "")
     return 0 if status == "FINISHED" else 2
 
 
@@ -5595,7 +6196,8 @@ def cmd_status(args) -> int:
                 else:
                     when = (f"resets at {limit['resetsAt']}" if limit.get("resetsAt")
                             else f"resets in {limit['resetsIn']}")
-                    print(f"USAGE_LIMIT  {limit['kind']} limit; {when}")
+                    ended = _plan_ended_map(dict(os.environ), dt.datetime.now(dt.timezone.utc)).get(agent["runner"])
+                    print(f"USAGE_LIMIT  {limit['kind']} limit; {f'plan ended {ended}' if ended else when}")
         tail = [s for s in (cli_summary(e) for e in read_events(r / "events.ndjson")[-40:]) if s][-8:]
         print(json.dumps({"runner": agent["runner"], "round": r.name, "pid": run["pid"], "running": alive,
                           "status": "RUNNING" if alive else run.get("status"), "session": agent.get("sessionId"),
@@ -5614,7 +6216,9 @@ def branch_of(d: Path) -> str:
     for r in reversed(rounds(d)):
         run = json.loads((r / "run.json").read_text())
         for b in (run.get("git") or {}).get("branches") or []:
-            if b.get("branch") and (b.get("repoUrl") or agent["repo"]).rstrip("/").removesuffix(".git").lower() == agent["repo"].lower():
+            url = (b.get("repoUrl") or agent["repo"]).rstrip("/").removesuffix(".git").lower()
+            # The API's documentation shows it without the scheme.
+            if b.get("branch") and url.split("://")[-1] == agent["repo"].lower().split("://")[-1]:
                 return b["branch"]
     raise LoopError("the agent has not reported a branch yet (has a run finished?)")
 
@@ -5687,7 +6291,7 @@ def cmd_locked(args) -> int:
     """Check locked test blocks: <state>/locked/<n>.json = {"path": ..., "block": ...}."""
     d = slug_dir(args.slug)
     head = resolve_head(d, args.ref)
-    specs = sorted(inherited(d, "locked").glob("*.json"))
+    specs = run_files(inherited(d, "locked"), "*.json")
     if not specs:
         print("no locked test blocks registered (write <state>/locked/NN.json)")
         return 1
@@ -5718,7 +6322,7 @@ def _capture_stdout(fn, args) -> tuple[int, str]:
 
 def _locked_check_line(d: Path, args) -> str:
     """`N/M intact`, plus any CHANGED or MISSING path, or `none registered` when no spec exists."""
-    specs = [p for p in inherited(d, "locked").glob("*.json") if p.is_file()]
+    specs = [p for p in run_files(inherited(d, "locked"), "*.json") if p.is_file()]
     if not specs:
         return "none registered"
     _, text = _capture_stdout(cmd_locked, args)
@@ -5843,7 +6447,7 @@ def cmd_review_brief(args) -> int:
         raise LoopError("--base is needed: this slug has no executor loop")
     head = resolve_head(d, args.head)
     name = f"{base[:12]}..{head[:12]}"
-    past = {path.name for path in (d / "review").glob("*.findings.md")
+    past = {path.name for path in run_files(d / "review", "*.findings.md")
             if ".security." not in path.name} if (d / "review").is_dir() else set()
     past.discard(f"{name}.findings.md")
     if len(past) >= 3 and not args.extra:
@@ -5917,7 +6521,7 @@ def parsed_reviews(d: Path) -> list[tuple[Path, dict]]:
     """Every first finder's findings file in the run's review folder, parsed, oldest name first."""
     parsed = []
     if (d / "review").is_dir():
-        for p in sorted((d / "review").glob("*.findings.md")):
+        for p in run_files(d / "review", "*.findings.md"):
             if not p.name.endswith(".security.findings.md"):
                 parsed.append((p, review_findings(p.read_text())))
     return parsed
@@ -6163,8 +6767,7 @@ def _next_lines(rows: list[tuple[int, list[str]]]) -> list[str]:
     grant = _grant_lookup(environ, "followups", repository)
     lines = []
     for _, cells in _open_followups(rows):
-        starts = ((grant == "safe" and cells[5] == "safe")
-                  or (grant == "all" and cells[5] in {"safe", "risk"}))
+        starts = _followup_starts(grant, cells[5])
         lines.append(f"next      {'start' if starts else 'ask'}  {cells[2]}")
     return lines
 
@@ -6173,13 +6776,14 @@ def _finish_rows_output(d: Path, slug: str, final: str, rows: list[tuple[int, li
                          finish_rows: list[list[str]], extra: list[str]) -> None:
     started = dt.datetime.strptime(rows[0][1][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     wall = (dt.datetime.now(dt.timezone.utc) - started).total_seconds()
+    _close_intake_followups(slug, rows)  # nothing before FINISHED can fail any more
     print(f"FINISHED  {slug}  head {final[:12]}")
     print(f"wall      {int(wall) // 3600}h {int(wall) % 3600 // 60:02d}m since {rows[0][1][0]}")
     for line in extra:
         print(line)
     for cells in finish_rows:
         print(f"shipped   {cells[2]} — {cells[5]}")
-    for line in _next_lines(rows):
+    for line in _next_lines(read_log_rows(d)):
         print(line)
 
 
@@ -6373,6 +6977,7 @@ def cmd_finish(args) -> int:
 
     started = dt.datetime.strptime(rows[0][1][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     wall = (dt.datetime.now(dt.timezone.utc) - started).total_seconds()
+    _close_intake_followups(args.slug, rows)  # nothing before FINISHED can fail any more
     print(f"FINISHED  {args.slug}  head {final[:12]}")
     print(f"wall      {int(wall) // 3600}h {int(wall) % 3600 // 60:02d}m since {rows[0][1][0]}")
     if size is None:
@@ -6394,7 +6999,7 @@ def cmd_finish(args) -> int:
         print(f"deferred  {c[2]}")
     for slug, what in opened:
         print(f"followup  {slug}: {what}")
-    for line in _next_lines(rows):
+    for line in _next_lines(read_log_rows(d)):
         print(line)
     folders = run_folders(d)
     counted = [folder_rounds(f) for f in folders]
@@ -6427,8 +7032,9 @@ def cmd_finish(args) -> int:
 def record_status(run_path: Path, status: str) -> None:
     """Write a round's outcome into its run.json, recording when it ended; the other fields stay."""
     run = json.loads(run_path.read_text()) if run_path.exists() else {}
+    if run.get("status") != status or not run.get("finishedAt"):  # saying it again does not make it end later
+        run["finishedAt"] = now()
     run["status"] = status
-    run["finishedAt"] = now()
     save_json(run_path, run)
 
 
@@ -6437,10 +7043,19 @@ def cmd_mark(args) -> int:
     which lets a failed one hand its slug to the next executor."""
     d = slug_dir(args.slug)
     r = current_round(d)
+    before = json.loads((r / "run.json").read_text()) if (r / "run.json").exists() else {}
     record_status(r / "run.json", args.status)
     append_log(d, "review", f"round {r.name}: marked {args.status} by the coordinator",
                "the coordinator judged the round's report", str(r / "run.json"), args.status)
     environ = dict(os.environ)
+    if args.status == "ERROR":
+        try:
+            run = json.loads((r / "run.json").read_text())
+            runner = str(run.get("runner") or load_agent(d).get("runner") or "")
+            earlier = _parse_stamp(before.get("finishedAt")) if before.get("status") == "ERROR" else None
+            _retire_ended_plan(environ, runner, earlier or dt.datetime.now(dt.timezone.utc))
+        except (OSError, LoopError, ValueError):
+            pass
     if _budget_config(environ) is not None:
         try:
             run = json.loads((r / "run.json").read_text())
@@ -6503,6 +7118,8 @@ def cmd_cancel(args) -> int:
     run = json.loads((r / "run.json").read_text())
     if agent_is_local(agent):
         if pid_alive(run["pid"]):
+            with contextlib.suppress(OSError):  # a note for a wait that sees it die; it stays RUNNING until it has
+                save_json(r / "run.json", {**run, "stopRequested": now()})
             kill_tree(run["pid"])
         else:
             print(f"run {r.name} had already ended")
@@ -6581,6 +7198,9 @@ def cmd_log(args) -> int:
         _refuse_executor()
     if phase == "next" and args.result not in {"safe", "risk", "price"}:
         raise LoopError('a next row\'s result must be "safe", "risk" or "price"')
+    taken = _named_open_followups(args.taken_from)
+    if taken and os.environ.get("KERYX_EXECUTOR") == "1":
+        raise LoopError("an executor may not close a follow-up")
     d = slug_dir(args.slug, must_exist=False)
     runs = state_root()
     if d.parent == runs:  # a run under .keryx/, whose folder ignores itself; a legacy run keeps its own
@@ -6596,11 +7216,18 @@ def cmd_log(args) -> int:
             r = REPLACES_ROW.search(c[2])
             if r and int(r.group(1)) == n:
                 raise LoopError(f"row {n} was already replaced by row {i}; replace row {i} instead")
-    append_log(d, phase, decision, args.why, args.evidence, args.result)
-    lines = (d / "decisions.tsv").read_text().splitlines()
-    print(f"{d / 'decisions.tsv'}  row {len(lines) - 1}")  # the header is not a row
+    with _followups_lock() if taken else contextlib.nullcontext():
+        _named_open_followups(args.taken_from)  # again under the lock: another session may just have taken one
+        append_log(d, phase, decision, args.why, args.evidence, args.result)
+        number = len((d / "decisions.tsv").read_text().splitlines()) - 1
+        for source, row in taken:
+            _close_followup(source, row, f"started as {args.slug}")
+    print(f"{d / 'decisions.tsv'}  row {number}")  # the header is not a row
     if not standard_phase(phase):
         print(f"{phase} is not a standard phase", file=sys.stderr)
+    if phase == "next":
+        for source, row, body in _alike_followups(decision, (args.slug, number)):
+            print(f"alike     {source} row {row}: {body}")
     return 0
 
 
@@ -6646,30 +7273,42 @@ def _read_repo_settings() -> dict:
     return data
 
 
+def _shown_followup_days(settings: dict) -> int:
+    value = settings.get("followupDays", DEFAULT_FOLLOWUP_DAYS)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        return DEFAULT_FOLLOWUP_DAYS
+    return value
+
+
 def _repo_settings_lines(settings: dict) -> list[str]:
     ci = settings.get("ci") or "not set"
     report = settings.get("report") or "committed"
-    return [f"ci      {ci}", f"report  {report}"]
+    return [f"ci      {ci}", f"report  {report}", f"followups  {_shown_followup_days(settings)} days"]
 
 
 def cmd_repo(args) -> int:
-    if args.ci is not None or args.report is not None:
+    changing = args.ci is not None or args.report is not None or args.followup_days is not None
+    if changing:
         _refuse_executor()
     settings = _read_repo_settings()
-    if args.ci is not None or args.report is not None:
-        if args.ci is not None:
-            if not args.ci.strip():
-                raise LoopError("--ci needs a command")
-            if looks_secret(args.ci):
-                raise LoopError("that CI command looks like a credential; repository settings never store secrets")
-            settings["ci"] = args.ci
-        if args.report is not None:
-            settings["report"] = args.report
-        path = _repo_settings_path()
-        ensure_ignored(path.parent)
-        _write_json_atomic(path, settings, ".repo-config-")
+    if not changing:
+        print("\n".join(_repo_settings_lines(settings)))
         return 0
-    print("\n".join(_repo_settings_lines(settings)))
+    if args.followup_days is not None and args.followup_days < 1:
+        raise LoopError("--followup-days must be at least 1")
+    if args.ci is not None:
+        if not args.ci.strip():
+            raise LoopError("--ci needs a command")
+        if looks_secret(args.ci):
+            raise LoopError("that CI command looks like a credential; repository settings never store secrets")
+        settings["ci"] = args.ci
+    if args.report is not None:
+        settings["report"] = args.report
+    if args.followup_days is not None:
+        settings["followupDays"] = args.followup_days
+    path = _repo_settings_path()
+    ensure_ignored(path.parent)
+    _write_json_atomic(path, settings, ".repo-config-")
     return 0
 
 
@@ -6725,18 +7364,23 @@ def cmd_ask(args) -> int:
 def cmd_answer(args) -> int:
     _refuse_executor()
     folder = slug_dir(args.slug, must_exist=False)
-    rows = read_log_rows(folder)
-    open_rows = {number for number, _ in _open_questions(rows)}
-    open_rows.update(number for number, _ in _open_followups(rows))
-    if args.row not in open_rows:
-        raise LoopError(f"row {args.row} is not an open question or follow-up")
-    _, number = _append_owner_row(args.slug, "answer", f"row {args.row}: {args.text}", "-", "-", "closed")
-    print(f"{folder / 'decisions.tsv'}  row {number}")
+    wanted = list(dict.fromkeys([args.row, *args.also]))
+    with _followups_lock():
+        rows = read_log_rows(folder)
+        open_rows = {number for number, _ in _open_questions(rows)}
+        open_rows.update(number for number, _ in _open_followups(rows))
+        missing = [number for number in wanted if number not in open_rows]
+        if missing:
+            raise LoopError(f"row {missing[0]} is not an open question or follow-up")
+        append_log_rows(folder, [("answer", f"row {number}: {args.text}", "-", "-", "closed") for number in wanted])
+        last = len((folder / "decisions.tsv").read_text().splitlines()) - 1
+    for written in range(last - len(wanted) + 1, last + 1):
+        print(f"{folder / 'decisions.tsv'}  row {written}")
     return 0
 
 
 def cmd_inbox(args) -> int:
-    _print_inbox(dict(os.environ), args.all)
+    _print_inbox(dict(os.environ), args.all, args.limit, args.old)
     return 0
 
 
@@ -7142,20 +7786,14 @@ def _named(value) -> str | None:
 
 
 def _prompt_mode(round_dir: Path) -> str:
-    """The text after the first Mode: line of prompt.md, else unknown.
+    """The mode text of the round's brief (see mode_text), else unknown.
 
     The whole remainder of the line counts, so "TESTS-ONLY then IMPLEMENT" contains IMPLEMENT.
     """
     try:
-        lines = (round_dir / "prompt.md").read_text().splitlines()
-    except (OSError, ValueError):
+        return mode_text((round_dir / "prompt.md").read_text(errors="replace")) or "unknown"
+    except OSError:
         return "unknown"
-    for line in lines:
-        stripped = line.strip()
-        if stripped.lower().startswith("mode:"):
-            mode = stripped.split(":", 1)[1].strip()
-            return mode or "unknown"
-    return "unknown"
 
 
 def _round_runner(run: dict, agent_runner: str | None) -> str:
@@ -7274,6 +7912,21 @@ def cmd_spend(args) -> int:
     return completed.returncode
 
 
+def cmd_turn(turn_args: list[str]) -> int:
+    """Replace this process with turn.py.
+
+    The caller signals the process it started. The place lock has to live on that
+    same pid, and so do the signals the command must see.
+    """
+    script = Path(__file__).resolve().parent / "turn.py"
+    try:
+        os.execv(sys.executable, [sys.executable, "-I", str(script), *turn_args])
+    except OSError as exc:
+        print(f"keryx: cannot run turn ({exc})", file=sys.stderr)
+        return 1
+    return 1
+
+
 def _positive_seconds(text: str) -> int:
     """A whole number of seconds, at least 1."""
     try:
@@ -7286,6 +7939,10 @@ def _positive_seconds(text: str) -> int:
 
 
 def main(argv=None) -> int:
+    # The command after `--` may repeat any keryx flag. Argparse would treat those as ours.
+    raw = list(sys.argv[1:] if argv is None else argv)
+    if raw[:1] == ["turn"]:
+        return cmd_turn(raw[1:])
     p = argparse.ArgumentParser(prog="keryx.py", description=__doc__.split("\n\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     pf = sub.add_parser("preflight")
@@ -7299,6 +7956,9 @@ def main(argv=None) -> int:
     su.add_argument("--reset", action="append", default=None, metavar="RUNNER=WHEN[/EVERY]",
                     help="when RUNNER's plan resets (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ, "
                          "optionally /month or /week); RUNNER=none clears it")
+    su.add_argument("--ends", action="append", default=None, metavar="RUNNER=DATE",
+                    help="when RUNNER's plan ends (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ); "
+                         "a date alone means 23:59:59Z that day; RUNNER=none clears it")
     su.add_argument("--detect", action="store_true", help="print one line per executor: can this machine run it?")
     su.add_argument("--research", metavar="AGENT|none",
                     help="save a research agent (codex), or none so the session researches itself")
@@ -7346,8 +8006,11 @@ def main(argv=None) -> int:
     answer.add_argument("--slug", required=True)
     answer.add_argument("row", type=int)
     answer.add_argument("text")
+    answer.add_argument("--also", action="append", type=int, default=[], help="close this row with the same answer")
     inbox = sub.add_parser("inbox")
     inbox.add_argument("--all", action="store_true", help="read every repository under the configured roots")
+    inbox.add_argument("--limit", type=int, default=20, help="start rows to show per repository (0 shows all)")
+    inbox.add_argument("--old", action="store_true", help="also show aged, dated-ahead and deferred follow-ups")
     steps = sub.add_parser("steps")
     steps.add_argument("--slug", required=True)
     steps.add_argument("names", nargs="+", metavar="NAME")
@@ -7366,6 +8029,8 @@ def main(argv=None) -> int:
     repo = sub.add_parser("repo")
     repo.add_argument("--ci", help="the command this repository uses for CI")
     repo.add_argument("--report", choices=["committed", "local"], help="where this repository keeps run reports")
+    repo.add_argument("--followup-days", type=int,
+                      help="days a safe follow-up stays in the inbox (at least 1)")
     c = sub.add_parser("create")
     c.add_argument("--slug", required=True)
     c.add_argument("--prompt-file", required=True)
@@ -7422,6 +8087,8 @@ def main(argv=None) -> int:
                     help="do not print the mechanical CHECK block")
     lg = sub.add_parser("log")
     lg.add_argument("--slug", required=True)
+    lg.add_argument("--from", action="append", default=[], dest="taken_from", metavar="SLUG:ROW",
+                    help="close this open follow-up as started as this slug")
     for col in ("phase", "decision", "why", "evidence", "result"):
         lg.add_argument(col)
     rb = sub.add_parser("review-brief")
@@ -7453,6 +8120,8 @@ def main(argv=None) -> int:
     a = sub.add_parser("artifacts")
     a.add_argument("--slug", required=True)
     a.add_argument("--download", action="store_true")
+    # `turn` is dispatched before argparse (see main). This entry only lists it in --help.
+    sub.add_parser("turn", help="hold one shared place for a kind, then run a command")
     # spend's own flags (--root, --since, --until, --json) pass through. A subparser with REMAINDER
     # still rejects a leading option, so parse_known_args keeps them and only spend receives them.
     sub.add_parser("spend", help="attribute token spend from local session logs", add_help=False)
