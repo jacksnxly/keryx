@@ -26,7 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Iterator
+from typing import Callable, Iterator
 import warnings
 
 
@@ -342,6 +342,14 @@ def take_place(directory: Path, kind: str, places: int) -> tuple[int, int] | Non
     return None
 
 
+def _still_there(fd: int, path: Path) -> bool:
+    """Whether the open file is the one `path` names now, not one that was removed or replaced since."""
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except OSError:
+        return False
+
+
 def _lock_holder(path: Path) -> tuple[int, bytes] | None:
     """What tells one hold of a queue lock from the next: the file, and what its holder wrote into it."""
     try:
@@ -351,22 +359,21 @@ def _lock_holder(path: Path) -> tuple[int, bytes] | None:
 
 
 @contextlib.contextmanager
-def queue_lock(directory: Path, kind: str, until: float) -> Iterator[None]:
+def queue_lock(directory: Path, kind: str, until: float) -> Iterator[Callable[[], bool]]:
     """One process at a time looks at a kind's queue. Held for a moment only, never while waiting.
 
     A process frozen in that moment would block the kind, so after STUCK seconds of one and the same hold the lock file
-    is replaced. The places have locks of their own: the worst a holder that wakes up later can do is go out of order.
+    is replaced. A holder that wakes up later finds out by calling what this yields. The places have locks of their own,
+    so the worst it can do is start out of order.
     """
     path = directory / f"{kind}.queue"
     seen, since = None, time.monotonic()
     while True:
         fd = try_lock(path)
         if fd is not None:
-            holder = _lock_holder(path)
-            if holder is not None and holder[0] == os.fstat(fd).st_ino:
+            if _still_there(fd, path):
                 break
             release(fd)  # replaced while we took it
-            continue
         now = time.monotonic()
         if now >= until:
             raise QueueBusy
@@ -380,7 +387,7 @@ def queue_lock(directory: Path, kind: str, until: float) -> Iterator[None]:
     try:
         with contextlib.suppress(OSError):
             os.pwrite(fd, f"{os.getpid():>10} {time.monotonic():>20.6f}\n".encode(), 0)
-        yield
+        yield lambda: _still_there(fd, path)
     finally:
         release(fd)
 
@@ -395,10 +402,17 @@ def read_queue(directory: Path, kind: str, sweep: bool) -> list[Waiter]:
     waiters = []
     for number in ticket_numbers(directory, kind):
         path = directory / f"{kind}.{number}.wait"
-        if not lock_is_held(path):
-            if sweep:
-                with contextlib.suppress(OSError):
-                    path.unlink()
+        if sweep:
+            with contextlib.suppress(OSError):
+                fd = os.open(path, os.O_RDWR | _OPEN_FLAGS)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # refused while its owner lives
+                    if _still_there(fd, path):
+                        path.unlink()
+                    continue
+                finally:
+                    os.close(fd)
+        elif not lock_is_held(path):
             continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -412,16 +426,18 @@ class Ticket:
     """This process's own turn in the queue. Made and rewritten under the queue lock."""
 
     def __init__(self, directory: Path, kind: str, facts: dict[str, object]):
-        self.number = max(ticket_numbers(directory, kind), default=0) + 1
         self.facts = facts
         while True:
+            self.number = max(ticket_numbers(directory, kind), default=0) + 1
             self.path = directory / f"{kind}.{self.number}.wait"
             try:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _OPEN_FLAGS, 0o600)
                 fcntl.flock(self.fd, fcntl.LOCK_EX)
-                return
+                if _still_there(self.fd, self.path):
+                    return
+                os.close(self.fd)  # taken for a dead one's before it was locked
             except FileExistsError:
-                self.number += 1
+                pass
             except OSError as exc:
                 raise SettingsError(f"turns: cannot write {self.path} ({exc})") from None
 
@@ -435,7 +451,8 @@ class Ticket:
             raise SettingsError(f"turns: cannot write {self.path} ({exc})") from None
 
     def drop(self) -> None:
-        self.path.unlink(missing_ok=True)
+        if _still_there(self.fd, self.path):
+            self.path.unlink(missing_ok=True)
         release(self.fd)
 
 
@@ -463,7 +480,7 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str 
     try:
         while True:
             try:
-                with queue_lock(directory, kind, deadline + 1):
+                with queue_lock(directory, kind, deadline + 1) as held:
                     if time.monotonic() > deadline + 1:  # looks far too late: the wait is over, free place or not
                         raise PlaceDenied(reason == "memory")
                     queue = [w for w in read_queue(directory, kind, sweep=True)
@@ -485,7 +502,13 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str 
                         raise PlaceDenied(reason == "memory")
                     if ticket is None:
                         ticket = Ticket(directory, kind, facts)
-                    ticket.write(reason)
+                        ticket.write(reason)
+                        if not held():  # somebody took over while we were frozen: our look at the queue is out of date
+                            ticket.drop()
+                            ticket = None
+                            continue
+                    else:
+                        ticket.write(reason)
             except QueueBusy:
                 raise PlaceDenied(reason == "memory") from None
             if not announced:  # outside the lock: a caller that does not read this must not hold up the others
@@ -608,24 +631,34 @@ def lock_is_held(path: Path) -> bool:
         os.close(fd)
 
 
-def _kind_status(directory: Path, kind: str) -> tuple[list[str], list[str]]:
-    """The holders of a kind and its waiters. The waiters first, so a command that starts meanwhile is not missed."""
-    waiting = []
-    for place, w in enumerate(read_queue(directory, kind, sweep=False), 1):
-        why = WHY.get(w.reason, WHY["place"]) if w.answers else "not answering, skipped"
-        waiting.append(f"waiting {kind} {place}: {w.label or NO_LABEL} since {w.since} pid {w.pid} ({w.program})"
-                       f"{', --first' if w.first else ''}: {why}")
-    holding = []
-    found = [_LOCK_NAME.fullmatch(name) for name in os.listdir(directory)]
-    for number in sorted(int(m.group("n")) for m in found if m is not None and m.group("kind") == kind):
+def _places(names: list[str]) -> dict[str, list[int]]:
+    found: dict[str, list[int]] = {}
+    for m in map(_LOCK_NAME.fullmatch, names):
+        if m is not None:
+            found.setdefault(m.group("kind"), []).append(int(m.group("n")))
+    return found
+
+
+def _holders(directory: Path, kind: str, numbers: list[int]) -> list[str]:
+    rows = []
+    for number in sorted(numbers):
         if not lock_is_held(directory / f"{kind}.{number}.lock"):
             continue
         try:
             lines = (directory / f"{kind}.{number}.info").read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             lines = []
-        holding.append(f"{kind}.{number}: {lines[0] if lines and lines[0].strip() else NO_LABEL}")
-    return holding, waiting
+        rows.append(f"{kind}.{number}: {lines[0] if lines and lines[0].strip() else NO_LABEL}")
+    return rows
+
+
+def _waiting(directory: Path, kind: str) -> list[str]:
+    rows = []
+    for place, w in enumerate(read_queue(directory, kind, sweep=False), 1):
+        why = WHY.get(w.reason, WHY["place"]) if w.answers else "not answering, skipped"
+        rows.append(f"waiting {kind} {place}: {w.label or NO_LABEL} since {w.since} pid {w.pid} ({w.program})"
+                    f"{', --first' if w.first else ''}: {why}")
+    return rows
 
 
 def status_report(directory: Path) -> str:
@@ -634,19 +667,25 @@ def status_report(directory: Path) -> str:
         names = os.listdir(directory)
     except OSError:
         return "all free\n"
+    places = _places(names)
+    queues = {m.group("kind") for m in map(_TICKET.fullmatch, names) if m is not None}
     holding: list[str] = []
     waiting: list[str] = []
-    found = [_LOCK_NAME.fullmatch(name) or _TICKET.fullmatch(name) for name in names]
-    for kind in sorted({m.group("kind") for m in found if m is not None}):
+    for kind in sorted({*places, *queues}):
+        if kind not in queues:
+            holding += _holders(directory, kind, places[kind])
+            continue
+        # Both lists in one hold of the queue lock, the waiters first: a command that goes from waiting to running
+        # meanwhile is in one of them.
         try:
-            if f"{kind}.queue" not in names:
-                raise QueueBusy  # only shell scripts use it, or an older version: there is no queue to lock
             with queue_lock(directory, kind, time.monotonic() + 2):
-                rows = _kind_status(directory, kind)
-        except QueueBusy:
-            rows = _kind_status(directory, kind)
-        holding += rows[0]
-        waiting += rows[1]
+                rows = _waiting(directory, kind)
+                held = _holders(directory, kind, _places(os.listdir(directory)).get(kind, []))
+        except (QueueBusy, SettingsError):  # it can still be read
+            rows = _waiting(directory, kind)
+            held = _holders(directory, kind, _places(os.listdir(directory)).get(kind, []))
+        holding += held
+        waiting += rows
     return "\n".join([*holding, *waiting] or ["all free"]) + "\n"
 
 

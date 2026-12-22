@@ -12,6 +12,10 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import turn  # noqa: E402
 
 KERYX = Path(__file__).resolve().parents[1] / "scripts" / "keryx.py"
 KINDS = {"one": {}, "heavy": {"places": 2, "minFreeMb": 1}, "full": {"places": 2, "minFreeMb": 10 ** 9}}
@@ -171,6 +175,77 @@ class Queue(unittest.TestCase):
         self.assertEqual([p.wait(timeout=30) for p in both], [0, 0])
         self.assertLess(time.monotonic() - began, 20)
         self.assertEqual(self.turn("one", "--wait", "0", "--", "true")[0], 0)
+
+    def test_a_queue_lock_replaced_while_it_was_taken_is_taken_again(self):
+        self.places.mkdir()
+        path, real, taken = self.places / "one.queue", turn.try_lock, []
+        def replaced_once(name):
+            fd = real(name)
+            if not taken:
+                path.unlink()
+            taken.append(fd)
+            return fd
+        with mock.patch.object(turn, "try_lock", replaced_once), turn.queue_lock(self.places, "one", time.monotonic() + 5):
+            self.assertIsNone(real(path), "somebody else can take the lock we hold")
+        self.assertEqual(len(taken), 2)
+
+    def test_a_ticket_taken_away_before_it_was_locked_is_drawn_again(self):
+        self.places.mkdir()
+        real, done = fcntl.flock, []
+        def swept(fd, how):  # frozen here, somebody else took the queue over and the number too
+            if not done:
+                done.append(fd)
+                (self.places / "one.1.wait").unlink()
+                self.ticket("one", 1)
+            return real(fd, how)
+        with mock.patch.object(turn.fcntl, "flock", swept):
+            mine = turn.Ticket(self.places, "one", {})
+        self.assertEqual(self.tickets(), ["one.1.wait", "one.2.wait"])
+        mine.drop()
+        self.assertEqual(self.tickets(), ["one.1.wait"])
+
+    def test_a_ticket_drops_only_its_own_file(self):
+        self.places.mkdir()
+        mine = turn.Ticket(self.places, "one", {})
+        mine.path.unlink()
+        self.ticket("one", mine.number)
+        mine.drop()
+        self.assertEqual(self.tickets(), ["one.1.wait"])
+
+    def test_who_lost_the_queue_lock_looks_again_before_it_waits(self):
+        for name in ("heavy.1.lock", "heavy.2.lock"):
+            self.addCleanup(self.lock(name))
+        real, done = turn.Ticket, []
+        def late(*args):  # frozen between looking for its label and drawing a ticket
+            if not done:
+                done.append((self.places / "heavy.queue").unlink())
+                self.ticket("heavy", 1, label="lane")
+            return real(*args)
+        req = turn.Request(False, "heavy", 3, "lane", ("true",))
+        with mock.patch.object(turn, "Ticket", late), self.assertRaises(turn.AlreadyWaiting):
+            turn.wait_place(self.places, "heavy", turn.Kind(2, 1), req, "lane")
+        self.assertEqual(self.tickets(), ["heavy.1.wait"])
+
+    def test_a_free_queue_lock_is_taken_without_reading_the_file(self):
+        self.places.mkdir()
+        with mock.patch.object(Path, "read_bytes", side_effect=OSError(24, "Too many open files")), \
+                turn.queue_lock(self.places, "one", time.monotonic()):
+            pass
+
+    def test_status_reads_what_it_may_not_write(self):
+        self.addCleanup(self.lock("one.1.lock"))
+        self.ticket("one", 1)
+        (self.places / "one.queue").touch(0o444)
+        self.assertEqual(self.turn("status")[:2], (0, "one.1: unknown\nwaiting one 1: other since 01:02:03Z pid 1 (x): no place\n"))
+
+    def test_status_does_not_read_the_folder_again_for_every_idle_kind(self):
+        self.places.mkdir()
+        for n in range(200):
+            (self.places / f"prod-{n}.1.lock").touch()
+            (self.places / f"prod-{n}.queue").touch()
+        with mock.patch.object(turn.os, "listdir", side_effect=os.listdir) as listed:
+            self.assertEqual(turn.status_report(self.places), "all free\n")
+        self.assertLessEqual(listed.call_count, 2)
 
     def test_a_frozen_waiter_still_counts_for_its_label(self):
         for label in ("lane", "lane-b"):
