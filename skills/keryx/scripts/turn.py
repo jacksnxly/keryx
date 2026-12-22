@@ -393,7 +393,11 @@ def queue_lock(directory: Path, kind: str, until: float) -> Iterator[Callable[[]
 
 
 def ticket_numbers(directory: Path, kind: str) -> list[int]:
-    found = [_TICKET.fullmatch(name) for name in os.listdir(directory)]
+    try:
+        names = os.listdir(directory)
+    except PermissionError:  # places can be locked by name there, but nobody can see a queue
+        return []
+    found = [_TICKET.fullmatch(name) for name in names]
     return sorted(int(m.group("n")) for m in found if m is not None and m.group("kind") == kind)
 
 
@@ -407,6 +411,7 @@ def read_queue(directory: Path, kind: str, sweep: bool) -> list[Waiter]:
                 fd = os.open(path, os.O_RDWR | _OPEN_FLAGS)
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # refused while its owner lives
+                    fcntl.flock(fd, fcntl.LOCK_UN)  # frozen with it, this process would make the dead look alive
                     if _still_there(fd, path):
                         path.unlink()
                     continue
@@ -427,8 +432,10 @@ class Ticket:
 
     def __init__(self, directory: Path, kind: str, facts: dict[str, object]):
         self.facts = facts
+        self.number = 0
         while True:
-            self.number = max(ticket_numbers(directory, kind), default=0) + 1
+            # Never the same number twice: a file system that ignores case has files this kind does not list.
+            self.number = max([self.number, *ticket_numbers(directory, kind)]) + 1
             self.path = directory / f"{kind}.{self.number}.wait"
             try:
                 self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _OPEN_FLAGS, 0o600)
@@ -456,16 +463,15 @@ class Ticket:
         release(self.fd)
 
 
-def try_place(directory: Path, kind: str, spec: Kind, ahead: int) -> tuple[tuple[int, int] | None, str]:
-    """A place, or what is missing. With somebody ahead there is none, but the reason is still the real one."""
+def try_place(directory: Path, kind: str, spec: Kind) -> tuple[tuple[int, int] | None, str]:
+    """A place, or what is missing."""
     got = take_place(directory, kind, spec.places)
     if got is None:
         return None, "place"
-    enough = memory_ok(spec.min_free_mb)
-    if enough and not ahead:
+    if memory_ok(spec.min_free_mb):
         return got, ""
     release(got[0])
-    return None, "place" if enough else "memory"
+    return None, "memory"
 
 
 def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str | None) -> tuple[int, int]:
@@ -486,9 +492,13 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str 
                     queue = [w for w in read_queue(directory, kind, sweep=True)
                              if ticket is None or w.number != ticket.number]
                     mine = (not req.first, ticket.number if ticket is not None else float("inf"))
-                    ahead = sum(w.answers and w.order() < mine for w in queue)
-                    got, reason = try_place(directory, kind, spec, ahead)
+                    before = [w for w in queue if w.answers and w.order() < mine]
+                    # Only the next one touches the places: frozen with one, any other would keep it from the next.
+                    got, reason = (None, before[0].reason or "place") if before else try_place(directory, kind, spec)
                     if got is not None:
+                        if time.monotonic() > deadline + 1:
+                            release(got[0])
+                            raise PlaceDenied(False)
                         if ticket is not None:  # inside the lock: nobody sees this command wait and run
                             ticket.drop()
                             ticket = None
@@ -513,7 +523,7 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str 
                 raise PlaceDenied(reason == "memory") from None
             if not announced:  # outside the lock: a caller that does not read this must not hold up the others
                 said = "free memory" if reason == "memory" else f"a {kind} place"
-                print(f"keryx: waiting for {said}{f', {ahead} ahead' if ahead else ''}", file=sys.stderr, flush=True)
+                print(f"keryx: waiting for {said}{f', {len(before)} ahead' if before else ''}", file=sys.stderr, flush=True)
                 announced = True
             time.sleep(min(0.2 if now - started < 5 else 0.5, max(0.0, deadline - now)))
     finally:

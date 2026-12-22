@@ -247,6 +247,49 @@ class Queue(unittest.TestCase):
             self.assertEqual(turn.status_report(self.places), "all free\n")
         self.assertLessEqual(listed.call_count, 2)
 
+    def look(self, kind="one", spec=None, first=False, label=None):
+        """One look at the queue in this process, as `--wait 0` takes it."""
+        return turn.wait_place(self.places, kind, spec or turn.Kind(), turn.Request(False, kind, 0, label, ("true",), first), label)
+
+    def test_who_is_not_next_leaves_the_places_alone(self):
+        self.ticket("one", 1, reason="memory")
+        with mock.patch.object(turn, "take_place", side_effect=AssertionError("it locked a place")), \
+                self.assertRaises(turn.PlaceDenied) as denied:
+            self.look()
+        self.assertTrue(denied.exception.memory)  # it waits for what the one before it waits for
+
+    def test_a_look_that_took_too_long_runs_nothing(self):
+        self.places.mkdir()
+        slow = lambda *a, **kw: time.sleep(1.2) or []
+        with mock.patch.object(turn, "read_queue", slow), self.assertRaises(turn.PlaceDenied):
+            self.look()
+        self.assertFalse(turn.lock_is_held(self.places / "one.1.lock"))
+
+    def test_a_dead_ticket_is_not_locked_while_it_is_removed(self):
+        dead = self.ticket("one", 1, held=False)
+        real = Path.unlink
+        def unlink(path, **kw):
+            if path == dead:
+                self.assertFalse(turn.lock_is_held(path), "frozen here it would pass for a live one")
+            return real(path, **kw)
+        with mock.patch.object(Path, "unlink", unlink):
+            self.assertEqual(turn.read_queue(self.places, "one", sweep=True), [])
+        self.assertFalse(dead.exists())
+
+    def test_a_number_that_is_taken_but_not_listed_is_passed_over(self):
+        self.ticket("one", 1)  # as Build.1.wait is for build where names ignore case
+        with mock.patch.object(turn, "ticket_numbers", return_value=[]):
+            mine = turn.Ticket(self.places, "one", {})
+        self.assertEqual(mine.number, 2)
+        mine.drop()
+
+    @unittest.skipIf(os.geteuid() == 0, "root may list every folder")
+    def test_a_folder_that_cannot_be_listed_has_places_but_no_queue(self):
+        self.places.mkdir()
+        self.places.chmod(0o300)
+        self.addCleanup(self.places.chmod, 0o700)
+        self.assertEqual(self.turn("one", "--wait", "0", "--", "true")[0], 0)
+
     def test_a_frozen_waiter_still_counts_for_its_label(self):
         for label in ("lane", "lane-b"):
             self.hold("heavy", label)
