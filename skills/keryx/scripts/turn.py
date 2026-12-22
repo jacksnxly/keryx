@@ -304,14 +304,17 @@ def poll_interval(elapsed: float) -> float:
 def wait_place(directory: Path, kind: str, spec: Kind, wait: float) -> tuple[int, int]:
     started = time.monotonic()
     deadline = started + wait
-    announced = False
+    announced = memory = False
     while True:
+        if announced and time.monotonic() > deadline + 1:  # woke far too late: the wait is over, free place or not
+            raise PlaceDenied(memory)
         if memory_ok(spec.min_free_mb):
             got = take_place(directory, kind, spec.places)
             reason = None if got is not None else "place"
         else:
             got = None
             reason = "memory"
+        memory = reason == "memory"
         if got is not None:
             return got
         now = time.monotonic()
@@ -443,11 +446,15 @@ def _finish(code: int) -> int:
 
 def run(directory: Path, kind: str, spec: Kind, req: Request) -> int:
     pending: dict[str, subprocess.Popen | int | None] = {"proc": None, "sig": None}
+    launch: dict[str, object] = {"on": False, "sig": None}
 
     def on_signal(signum: int, _frame) -> None:
         # No child yet: stop waiting and do not start the command. Otherwise the
         # command has to see the signal, or it keeps the work going after we die.
         pending["sig"] = signum
+        if launch["on"]:  # the command may exist already: it gets the signal as soon as we know its pid
+            launch["sig"] = signum
+            return
         proc = pending["proc"]
         if not isinstance(proc, subprocess.Popen):
             raise KeyboardInterrupt
@@ -472,9 +479,11 @@ def run(directory: Path, kind: str, spec: Kind, req: Request) -> int:
             return 75
         label = req.label if req.label is not None else session_label()
         info = directory / f"{kind}.{place}.info"
+        launch["on"] = True
         proc = start_command(req.cmd, spec.nice, info, label)
         pending["proc"] = proc
-        signaled = pending["sig"]
+        launch["on"] = False
+        signaled = launch["sig"]
         if isinstance(signaled, int) and proc.poll() is None:
             try:
                 os.killpg(proc.pid, signaled)

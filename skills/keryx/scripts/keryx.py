@@ -119,6 +119,7 @@ import os
 import re
 import secrets
 import selectors
+import shlex
 import shutil
 import signal
 import stat
@@ -440,12 +441,23 @@ def tsv_cell(value) -> str:
 
 def append_log(d: Path, phase: str, decision: str, why: str, evidence: str, result: str) -> None:
     """Append a row to <state>/decisions.tsv (columns: ts phase decision why evidence result)."""
+    append_log_rows(d, [(phase, decision, why, evidence, result)])
+
+
+def append_log_rows(d: Path, rows: list[tuple[str, str, str, str, str]]) -> None:
+    """Append rows in one write, all of them or none: what a full disk cut short is taken back."""
     d.mkdir(parents=True, exist_ok=True)
-    log = d / "decisions.tsv"
-    with log.open("a") as fh:
-        if log.stat().st_size == 0:
-            fh.write("ts\tphase\tdecision\twhy\tevidence\tresult\n")
-        fh.write("\t".join(tsv_cell(c) for c in (now(), phase, decision, why, evidence, result)) + "\n")
+    text = "".join("\t".join(tsv_cell(c) for c in (now(), *row)) + "\n" for row in rows)
+    with (d / "decisions.tsv").open("ab", buffering=0) as fh:
+        start = os.fstat(fh.fileno()).st_size
+        if start == 0:
+            text = "ts\tphase\tdecision\twhy\tevidence\tresult\n" + text
+        data = text.encode()
+        written = fh.write(data)
+        if written != len(data):
+            if os.fstat(fh.fileno()).st_size == start + written:  # nobody else's row came after ours
+                os.ftruncate(fh.fileno(), start)
+            raise LoopError(f"could not write {d / 'decisions.tsv'}: the disk is full; nothing was logged")
 
 
 def rounds(d: Path) -> list[Path]:
@@ -1977,8 +1989,11 @@ def report_usage_limit(d: Path, r: Path, limit: dict) -> None:
     else:
         when = "reset time unknown"
     print(f"USAGE_LIMIT  {limit['kind']} limit; {when}")
-    print("      reset within ~45 min: wait, then followup on this slug (or create on it again if followup finds "
-          "no session); later: the next rung (keryx.py executors --after RUNNER; inline means you)")
+    if runner in _plan_ended_map(environ, dt.datetime.now(dt.timezone.utc)):
+        print(f"      {runner}'s plan has ended, so the reset does not bring it back: go to the next rung")
+    else:
+        print("      reset within ~45 min: wait, then followup on this slug (or create on it again if followup finds "
+              "no session); later: the next rung (keryx.py executors --after RUNNER; inline means you)")
     append_log(d, "dispatch", f"round {r.name}: usage limit ({limit['kind']})", "the executor reported its limit",
                f"{r / 'result.md'}", when)
     if isinstance(runner, str) and runner:
@@ -2794,15 +2809,20 @@ def _followup_starts(grant: str, result: str) -> bool:
 
 
 _FROM_SPEC = re.compile(r"([a-z0-9][a-z0-9-]{0,60}):([1-9]\d*)")
-# An intake names a follow-up as `SLUG row N`, `SLUG:N` or `SLUG#N`. The slug is its own word, so a longer
-# name that merely ends the same way is not a reference.
-_INTAKE_REF = re.compile(r"(?<![a-z0-9-])([a-z0-9][a-z0-9-]{0,60})(?: row |:|#)([1-9]\d*)\b")
+# An intake names a follow-up as `SLUG row N`, `SLUG:N` or `SLUG#N`, with the repository in front when it was copied
+# from the inbox. Part of a longer name, a path or a URL is not a reference.
+_INTAKE_REF = re.compile(r"(?<![\w./:#@-])(?:([\w.-]+)/)?([a-z0-9][a-z0-9-]{0,60})(?: row |:|#)([1-9]\d*)(?![\w-]|\.\d)")
 _TEXT_DATE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 _WORD = re.compile(r"[a-z0-9]{2,}")
 # Weighted overlap. In a repository with 614 open rows the reworded repeats scored 0.26 to 0.71, and below 0.25
 # nearly every pair was two different tasks. The hint never stops a row, so it leans towards naming one.
 ALIKE_MIN = 0.25
 DEFAULT_FOLLOWUP_DAYS = 14
+
+
+def _followups_lock() -> "_locked_file":
+    """Held from the check that a follow-up is open until it is closed, so two sessions cannot both take it."""
+    return _locked_file(state_root().parent / "followups")
 
 
 def _named_open_followups(specs: list[str]) -> list[tuple[str, int]]:
@@ -2835,17 +2855,21 @@ def _close_followup(slug: str, row: int, how: str) -> bool:
 
 
 def _close_intake_followups(slug: str, rows: list[tuple[int, list[str]]]) -> None:
-    """When a run has finished, close the open follow-ups its intake rows name. Any other phase names nothing."""
-    seen = set()
+    """When a run has finished, close the open follow-ups its intake rows name: in the task, the why or the evidence
+    (in the field logs half of them stand in the last two). Any other phase names nothing. An executor closes none."""
+    if os.environ.get("KERYX_EXECUTOR") == "1":
+        return
+    repository = main_worktree().name
+    named = {}  # in the order they are named, each once
     for _, cells in rows:
-        if cells[1] != "intake":
-            continue
-        for match in _INTAKE_REF.finditer(cells[2]):
-            named = (match.group(1), int(match.group(2)))
-            if named in seen:
-                continue
-            seen.add(named)
-            _close_followup(named[0], named[1], f"done in {slug}")
+        if cells[1] == "intake":
+            for match in _INTAKE_REF.finditer("\n".join(cells[2:5])):
+                if match.group(1) in (None, repository):
+                    named[(match.group(2), int(match.group(3)))] = True
+    if named:
+        with _followups_lock():
+            for source, row in named:
+                _close_followup(source, row, f"done in {slug}")
 
 
 def _word_set(text: str) -> set[str]:
@@ -2912,15 +2936,16 @@ def _dates_in(text: str) -> list[dt.date]:
     return found
 
 
-def _followup_hold(cells: list[str], today: dt.date, days: int, now: dt.datetime) -> str | None:
+def _followup_hold(cells: list[str], today: dt.date, days: int, now: dt.datetime, starts: bool) -> str | None:
     """Why a follow-up leaves the inbox, or None when it stays. Nothing is deleted either way.
 
-    A risk or a price never ages out. A safe row does: a date still ahead waits, and a date that has
-    arrived since the row was written starts its age over. A deferred minor waits with them.
+    A risk, a price or a row the owner has to answer never ages out. A safe one that may start by itself does:
+    a date still ahead waits, and a date that has arrived since the row was written starts its age over. A deferred
+    minor waits with them.
     """
-    if "(deferred" in cells[2].split(":", 1)[0].casefold():
+    if cells[2].casefold().startswith("minor (deferred") and cells[5] != "price":
         return "deferred"
-    if cells[5] != "safe":
+    if cells[5] != "safe" or not starts:
         return None
     dates = _dates_in(cells[2])
     if any(day > today for day in dates):
@@ -3042,12 +3067,13 @@ def _print_inbox(environ: dict, include_roots: bool, limit: int = 20, show_old: 
                              for number, cells in _open_questions(rows))
             for number, cells in _open_followups(rows):
                 item = (repository, folder.name, number, cells)
-                reason = _followup_hold(cells, today, days, now)
+                may_start = _followup_starts(grant, cells[5])
+                reason = _followup_hold(cells, today, days, now, may_start)
                 if reason is not None and not show_old:
                     counts[reason] += 1
                     continue
                 # An aged row brought back with --old stays outside the newest-start cap.
-                if reason is None and _followup_starts(grant, cells[5]):
+                if reason is None and may_start:
                     starts.append(item)
                 else:
                     visible.append(item)
@@ -3201,6 +3227,9 @@ def _store_limit(path: Path, runner: str, kind: str, until: str, at: dt.datetime
     existing = current.get(runner)
     moment = _as_utc(at)
     old_until = _parse_stamp(existing.get("until")) if existing else None
+    if (old_until is not None and old_until > moment and existing.get("kind") == "plan ended"
+            and kind != "plan ended"):
+        return None  # a limit resets, an ended plan does not
     new_until = _parse_stamp(until)
     if old_until is not None and old_until > moment and (new_until is None or new_until <= moment):
         return None
@@ -3246,7 +3275,8 @@ def _valid_ends(value: object) -> dict[str, str]:
         return {}
     kept: dict[str, str] = {}
     for name, stamp in value.items():
-        if (isinstance(name, str) and name and isinstance(stamp, str) and _parse_stamp(stamp) is not None
+        parsed = _parse_stamp(stamp)
+        if (isinstance(name, str) and name and parsed is not None and _stamp(parsed) == stamp
                 and not looks_secret(name) and not looks_secret(stamp)):
             kept[name] = stamp
     return kept
@@ -3329,7 +3359,7 @@ def _on_plans_last_day(environ: dict, runner: str, at: dt.datetime) -> bool:
 
 
 def _retire_ended_plan(environ: dict, runner: str, at: dt.datetime) -> None:
-    """On the plan's last day an ERROR retires the runner now, whatever the round's text said.
+    """On the plan's last day a round that just ended ERROR retires the runner now, whatever its text said.
     Never raises: the round has already ended."""
     if not _on_plans_last_day(environ, runner, at):
         return
@@ -3825,12 +3855,16 @@ def mode_text(text: str) -> str:
     `Mode` and a known mode anywhere in a line; then a title that has one after a comma or a bracket ("# …, IMPLEMENT"). The one reader
     for the cost ledger and the outcomes (seen 2026-12-17: two readers disagreed and 303 rounds of a day had no mode)."""
     lines = [line.strip().replace("**", "") for line in text.splitlines()]
+    title = None
     found = (next((m for line in lines if (m := _MODE_LINE.match(line))), None)
              or next((m for line in lines if (m := _MODE_INLINE.search(line))), None)
-             or next((m for line in lines[:1] if line.startswith("#") and (m := _MODE_TITLE.search(line))), None))
+             or (title := next((m for line in lines[:1] if line.startswith("#") and (m := _MODE_TITLE.search(line))),
+                               None)))
     if found is None:
         return ""
     mode = found.group(1).strip()
+    if found is title and "(" not in mode.split(")", 1)[0]:
+        mode = mode.split(")", 1)[0]  # `# Brief 02 (QA): verify FIX` says QA; the rest is the title
     return mode[:-1] if mode.endswith(")") and mode.count(")") > mode.count("(") else mode
 
 
@@ -3918,13 +3952,14 @@ class _locked_file:
         return False
 
 
-def clear_limit(environ: dict, runner: str) -> None:
-    """Drop `runner`'s record from limits.json, locked and written like record_limit. Never raises."""
+def clear_limit(environ: dict, runner: str, plan_ended: bool = False) -> None:
+    """Drop `runner`'s record from limits.json, locked and written like record_limit. Never raises.
+    A plan that ended stays on record unless `plan_ended`: another session may have written it a moment ago."""
     path = _limits_path(environ)
     try:
         with _locked_file(path):
             current = _saved_limits(path)
-            if runner in current:
+            if runner in current and (plan_ended or current[runner].get("kind") != "plan ended"):
                 del current[runner]
                 _write_limits(path, current)
     except OSError:
@@ -4997,7 +5032,7 @@ def cmd_setup(args) -> int:
         recorded = _recorded_plan_ends(environ, dt.datetime.now(dt.timezone.utc)) if end_args else {}
         for text in end_args:
             if text.split("=", 1)[0].strip() in recorded:
-                clear_limit(environ, text.split("=", 1)[0].strip())
+                clear_limit(environ, text.split("=", 1)[0].strip(), plan_ended=True)
         print(path)
     if args.detect:
         _detect_executors()
@@ -5273,10 +5308,11 @@ def cmd_executors(args) -> int:
         meters = codex_meters(config, environ, at, max_age=0)
         ranked = choose_executors(config, environ, at, brief_mode("Mode: " + args.mode), args.size, meters, cost_samples(environ))
         if not any(item["fits"] is True for item in ranked):
+            ended_plans = _plan_ended_map(environ, at)
             for name in ladder:
                 provider = config.get("providers", {}).get(name)
-                if not provider or not is_login_provider(provider):
-                    continue
+                if name in ended_plans or not provider or not is_login_provider(provider):
+                    continue  # a credit frees a window, never a plan that has ended
                 spend = credit_to_spend(meters.get(name), at, True)
                 if spend is None:
                     continue
@@ -5481,8 +5517,9 @@ def _reuse_worktree(wt: Path, branch: str, start: str) -> None:
         git("worktree", "add", "-b", branch, str(wt), start)
 
 
-def _dirty_count(wt: Path) -> int:
-    """Changed, new and deleted files, not ignored ones. Status must not refresh the real index."""
+def _dirty_count(wt: Path) -> int | None:
+    """Changed, new and deleted files, not ignored ones; None when git cannot say. Status must not refresh the
+    real index."""
     if not wt.is_dir():
         return 0
     env = dict(os.environ)
@@ -5490,41 +5527,38 @@ def _dirty_count(wt: Path) -> int:
     env["GIT_OPTIONAL_LOCKS"] = "0"
     out = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=wt, env=env, capture_output=True, text=True)
     if out.returncode != 0:
-        return 0
+        return None
     return sum(1 for line in out.stdout.splitlines() if line.strip())
 
 
-def _uncommitted_patch(old: Path, against: str) -> bytes:
-    """A binary diff of `old`'s uncommitted files against `against`, built in a temporary index.
-    The worktree's own index and branch are not the ones written, so they stay as they are."""
+def _uncommitted_patch(old: Path) -> bytes:
+    """A binary diff of `old`'s uncommitted files against its own head, built in a temporary index: against any other
+    commit it would also undo what that commit has and `old` has not. The worktree's own index and branch are not
+    the ones written, so they stay as they are. Git's settings for people (colours, prefixes) do not shape it."""
     with tempfile.TemporaryDirectory(prefix="keryx-index-") as folder:
         env = dict(os.environ)
         env["GIT_INDEX_FILE"] = str(Path(folder) / "index")
 
         def run(*args: str) -> subprocess.CompletedProcess:
             return subprocess.run(["git", *args], cwd=old, env=env, capture_output=True)
-        if run("read-tree", against).returncode != 0 or run("add", "-A").returncode != 0:
+        if run("read-tree", "HEAD").returncode != 0 or run("add", "-A").returncode != 0:
             return b""
         tree = run("write-tree")
         if tree.returncode != 0:
             return b""
-        sha = tree.stdout.decode().strip()
-        diff_env = dict(os.environ)
-        diff_env.pop("GIT_INDEX_FILE", None)
-        diff_env["GIT_OPTIONAL_LOCKS"] = "0"
-        diff = subprocess.run(["git", "diff", "--binary", against, sha], cwd=old, env=diff_env, capture_output=True)
+        diff = run("diff-tree", "-p", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv",
+                   "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", tree.stdout.decode().strip())
         return diff.stdout if diff.returncode == 0 else b""
 
 
 def _apply_patch(new: Path, patch: bytes) -> bool:
+    """All of the patch or none of it, byte for byte whatever git's whitespace settings are."""
     if not patch.strip():
         return False
     env = dict(os.environ)
     env.pop("GIT_INDEX_FILE", None)
-    check = subprocess.run(["git", "apply", "--binary", "--check"], cwd=new, env=env, input=patch, capture_output=True)
-    if check.returncode != 0:
-        return False
-    applied = subprocess.run(["git", "apply", "--binary"], cwd=new, env=env, input=patch, capture_output=True)
+    applied = subprocess.run(["git", "-c", "apply.ignoreWhitespace=no", "apply", "--binary", "--whitespace=nowarn"],
+                             cwd=new, env=env, input=patch, capture_output=True)
     return applied.returncode == 0
 
 
@@ -5544,6 +5578,9 @@ def _carry_switch(d: Path, plan: dict, new_wt: Path) -> None:
         return
     status = plan.get("status")
     count = _dirty_count(old)
+    if count is None:
+        print(f"could not read the state of {old_raw}: look there for uncommitted files before you go on")
+        return
     if status in ("CANCELLED", "STALLED"):
         if count:
             print(f"{count} uncommitted files stay in {old_raw}")
@@ -5551,8 +5588,7 @@ def _carry_switch(d: Path, plan: dict, new_wt: Path) -> None:
     if status not in ("ERROR", "EXPIRED") or count == 0:
         return
     try:
-        against = subprocess.run(["git", "rev-parse", "HEAD"], cwd=new_wt, capture_output=True, text=True)
-        ok = against.returncode == 0 and _apply_patch(new_wt, _uncommitted_patch(old, against.stdout.strip()))
+        ok = _apply_patch(new_wt, _uncommitted_patch(old))
     except OSError:
         ok = False
     if ok:
@@ -5909,10 +5945,14 @@ def _wait_cli(d: Path, args) -> int:
         last = next((e for e in reversed(events_all) if e.get("type") in result_types), {})
         code = (0 if last.get("type") != "turn.failed" and not last.get("is_error") else 1) if codex \
             else (0 if not last.get("is_error") else 1)
+    # A round `cancel` or an earlier wait stopped stays stopped, unless it had finished after all.
+    stopped = json.loads((r / "run.json").read_text()).get("status")
     outcome = (vibe_outcome(events_all, code, _read_vibe_export(r)) if vibe
                else codex_outcome(events_all, code) if codex else cli_outcome(events_all, code))
     if died and outcome["status"] == "RUNNING":
         outcome["status"] = "ERROR"
+    if stopped in ("CANCELLED", "STALLED") and outcome["status"] != "FINISHED":
+        outcome["status"] = stopped
     if timed_out:
         outcome["status"] = "CANCELLED"
     if is_stalled:
@@ -5970,7 +6010,7 @@ def _wait_cli(d: Path, args) -> int:
 
 
 def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.datetime) -> None:
-    """The next command after a local ERROR. Nothing when that rung is the coordinator."""
+    """The next command after an ERROR. Nothing when that rung is the coordinator."""
     try:
         nxt = _executor_after(ordered_ladder(load_config(environ), at), runner, environ, at)
     except (LoopError, OSError, ValueError):
@@ -5981,7 +6021,7 @@ def _print_next_create(d: Path, r: Path, runner: str, environ: dict, at: dt.date
         slug = load_agent(d).get("slug") or d.name
     except (OSError, ValueError):
         slug = d.name
-    print(f"next      keryx.py create --slug {slug} --runner {nxt} --prompt-file {r / 'prompt.md'}")
+    print(f"next      keryx.py create --slug {slug} --runner {nxt} --prompt-file {shlex.quote(str(r / 'prompt.md'))}")
 
 
 def _wait_local(d: Path, args) -> int:
@@ -5993,16 +6033,18 @@ def _wait_local(d: Path, args) -> int:
         r = current_round(d)
         run = json.loads((r / "run.json").read_text())
         limit = run.get("usageLimit")
-        if not (was_running and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0):
+        environ = dict(os.environ)
+        at = dt.datetime.now(dt.timezone.utc)
+        runner = str(run.get("runner") or load_agent(d).get("runner") or "")
+        failed_now = was_running and run.get("status") == "ERROR"
+        if failed_now:  # reading an old failure again says nothing about the plan today
+            _retire_ended_plan(environ, runner, at)
+        if not (failed_now and isinstance(limit, dict) and limit.get("kind") == "rate" and retries > 0
+                and runner not in _plan_ended_map(environ, at)):
             if isinstance(limit, dict):
                 report_usage_limit(d, r, limit)
-            if run.get("status") == "ERROR":
-                runner = str(run.get("runner") or load_agent(d).get("runner") or "")
-                if runner:
-                    environ = dict(os.environ)
-                    at = dt.datetime.now(dt.timezone.utc)
-                    _retire_ended_plan(environ, runner, at)
-                    _print_next_create(d, r, runner, environ, at)
+            if run.get("status") == "ERROR" and runner:
+                _print_next_create(d, r, runner, environ, at)
             if code == 0 and run.get("status") == "FINISHED" and not args.no_check:
                 mechanical_check(d, args.slug)
             return code
@@ -6032,6 +6074,7 @@ def cmd_wait(args) -> int:
     r = current_round(d)
     run = json.loads((r / "run.json").read_text())
     run_id, agent_id = run["id"], agent["agentId"]
+    was_running = run.get("status") not in TERMINAL_RUN_STATES
     deadline = time.monotonic() + args.timeout
     last_id = None
     final = None
@@ -6084,6 +6127,13 @@ def cmd_wait(args) -> int:
     append_log(d, "dispatch", f"run {r.name}: run ended", "terminal run state",
                f"run {run_id}, {r / 'result.md'}", f"{status} in {run.get('durationMs')} ms")
     print(f"run {run_id} {status}; result saved to {r / 'result.md'}")
+    if status == "ERROR":
+        environ = dict(os.environ)
+        at = dt.datetime.now(dt.timezone.utc)
+        runner = str(agent.get("runner") or "cloud")
+        if was_running:
+            _retire_ended_plan(environ, runner, at)
+        _print_next_create(d, r, runner, environ, at)
     return 0 if status == "FINISHED" else 2
 
 
@@ -6108,7 +6158,8 @@ def cmd_status(args) -> int:
                 else:
                     when = (f"resets at {limit['resetsAt']}" if limit.get("resetsAt")
                             else f"resets in {limit['resetsIn']}")
-                    print(f"USAGE_LIMIT  {limit['kind']} limit; {when}")
+                    ended = agent["runner"] in _plan_ended_map(dict(os.environ), dt.datetime.now(dt.timezone.utc))
+                    print(f"USAGE_LIMIT  {limit['kind']} limit; {'its plan has ended' if ended else when}")
         tail = [s for s in (cli_summary(e) for e in read_events(r / "events.ndjson")[-40:]) if s][-8:]
         print(json.dumps({"runner": agent["runner"], "round": r.name, "pid": run["pid"], "running": alive,
                           "status": "RUNNING" if alive else run.get("status"), "session": agent.get("sessionId"),
@@ -6683,9 +6734,9 @@ def _next_lines(rows: list[tuple[int, list[str]]]) -> list[str]:
 
 def _finish_rows_output(d: Path, slug: str, final: str, rows: list[tuple[int, list[str]]],
                          finish_rows: list[list[str]], extra: list[str]) -> None:
-    _close_intake_followups(slug, rows)  # only once this path is about to print FINISHED
     started = dt.datetime.strptime(rows[0][1][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     wall = (dt.datetime.now(dt.timezone.utc) - started).total_seconds()
+    _close_intake_followups(slug, rows)  # nothing before FINISHED can fail any more
     print(f"FINISHED  {slug}  head {final[:12]}")
     print(f"wall      {int(wall) // 3600}h {int(wall) % 3600 // 60:02d}m since {rows[0][1][0]}")
     for line in extra:
@@ -6884,9 +6935,9 @@ def cmd_finish(args) -> int:
         return (f"review    {path}  head {r['head'][:12]}, {where}  "
                 f"P0 {c['P0']} · P1 {c['P1']} · P2 {c['P2']} · P3 {c['P3']}")
 
-    _close_intake_followups(args.slug, rows)  # only once this path is about to print FINISHED
     started = dt.datetime.strptime(rows[0][1][0], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=dt.timezone.utc)
     wall = (dt.datetime.now(dt.timezone.utc) - started).total_seconds()
+    _close_intake_followups(args.slug, rows)  # nothing before FINISHED can fail any more
     print(f"FINISHED  {args.slug}  head {final[:12]}")
     print(f"wall      {int(wall) // 3600}h {int(wall) % 3600 // 60:02d}m since {rows[0][1][0]}")
     if size is None:
@@ -6951,11 +7002,12 @@ def cmd_mark(args) -> int:
     which lets a failed one hand its slug to the next executor."""
     d = slug_dir(args.slug)
     r = current_round(d)
+    before = json.loads((r / "run.json").read_text()).get("status") if (r / "run.json").exists() else None
     record_status(r / "run.json", args.status)
     append_log(d, "review", f"round {r.name}: marked {args.status} by the coordinator",
                "the coordinator judged the round's report", str(r / "run.json"), args.status)
     environ = dict(os.environ)
-    if args.status == "ERROR":
+    if args.status == "ERROR" and before != "ERROR":
         try:
             run = json.loads((r / "run.json").read_text())
             runner = str(run.get("runner") or load_agent(d).get("runner") or "")
@@ -7024,6 +7076,7 @@ def cmd_cancel(args) -> int:
     run = json.loads((r / "run.json").read_text())
     if agent_is_local(agent):
         if pid_alive(run["pid"]):
+            record_status(r / "run.json", "CANCELLED")  # first, so a wait that sees it die knows why
             kill_tree(run["pid"])
         else:
             print(f"run {r.name} had already ended")
@@ -7120,14 +7173,15 @@ def cmd_log(args) -> int:
             r = REPLACES_ROW.search(c[2])
             if r and int(r.group(1)) == n:
                 raise LoopError(f"row {n} was already replaced by row {i}; replace row {i} instead")
-    append_log(d, phase, decision, args.why, args.evidence, args.result)
-    lines = (d / "decisions.tsv").read_text().splitlines()
-    number = len(lines) - 1
+    with _followups_lock() if taken else contextlib.nullcontext():
+        _named_open_followups(args.taken_from)  # again under the lock: another session may just have taken one
+        append_log(d, phase, decision, args.why, args.evidence, args.result)
+        number = len((d / "decisions.tsv").read_text().splitlines()) - 1
+        for source, row in taken:
+            _close_followup(source, row, f"started as {args.slug}")
     print(f"{d / 'decisions.tsv'}  row {number}")  # the header is not a row
     if not standard_phase(phase):
         print(f"{phase} is not a standard phase", file=sys.stderr)
-    for source, row in taken:
-        _close_followup(source, row, f"started as {args.slug}")
     if phase == "next":
         for source, row, body in _alike_followups(decision, (args.slug, number)):
             print(f"alike     {source} row {row}: {body}")
@@ -7267,18 +7321,17 @@ def cmd_ask(args) -> int:
 def cmd_answer(args) -> int:
     _refuse_executor()
     folder = slug_dir(args.slug, must_exist=False)
-    rows = read_log_rows(folder)
-    open_rows = {number for number, _ in _open_questions(rows)}
-    open_rows.update(number for number, _ in _open_followups(rows))
-    wanted = []
-    for number in [args.row, *args.also]:
-        if number not in wanted:
-            wanted.append(number)
-    missing = [number for number in wanted if number not in open_rows]
-    if missing:
-        raise LoopError(f"row {missing[0]} is not an open question or follow-up")
-    for number in wanted:
-        _, written = _append_owner_row(args.slug, "answer", f"row {number}: {args.text}", "-", "-", "closed")
+    wanted = list(dict.fromkeys([args.row, *args.also]))
+    with _followups_lock():
+        rows = read_log_rows(folder)
+        open_rows = {number for number, _ in _open_questions(rows)}
+        open_rows.update(number for number, _ in _open_followups(rows))
+        missing = [number for number in wanted if number not in open_rows]
+        if missing:
+            raise LoopError(f"row {missing[0]} is not an open question or follow-up")
+        append_log_rows(folder, [("answer", f"row {number}: {args.text}", "-", "-", "closed") for number in wanted])
+        last = len((folder / "decisions.tsv").read_text().splitlines()) - 1
+    for written in range(last - len(wanted) + 1, last + 1):
         print(f"{folder / 'decisions.tsv'}  row {written}")
     return 0
 

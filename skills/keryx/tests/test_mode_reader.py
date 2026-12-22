@@ -20,7 +20,7 @@ BRIEFS = [  # (brief, the whole mode text, its first word)
     ("# slice-a round 04 — Mode: FIX (small). HARD STOP 05:00\n", "FIX (small). HARD STOP 05:00", "FIX"),
     ("# slice-a, Mode TESTS-ONLY (round 01): a test per city\n", "TESTS-ONLY (round 01): a test per city", "TESTS-ONLY"),
     ("# Brief: page parity, slice B (frontend only), IMPLEMENT\n\nText.\n", "IMPLEMENT", "IMPLEMENT"),
-    ("# Brief 02 (FIX): statement re-extraction, write path\n", "FIX): statement re-extraction, write path", "FIX"),
+    ("# Brief 02 (FIX): statement re-extraction, write path\n", "FIX", "FIX"),
 ]
 NO_MODE = ["Do the work.\n", "", "# Dark mode for the page\n\nModel: x\n", "Text\n\nThe fix is in Mode handling.\n",
            "Dispatch: storage reuse\n\nDo not IMPLEMENT anything else.\n"]
