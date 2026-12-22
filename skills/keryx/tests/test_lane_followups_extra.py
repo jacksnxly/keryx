@@ -4,6 +4,7 @@ The locked file covers the shapes the plan names. These cover a bad name in a ba
 the age boundary, and a repeat that only shares an ordinary word."""
 
 import datetime as dt
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -138,6 +139,24 @@ class FollowUpEdges(unittest.TestCase):
         self.assertNotIn("Stale idea", out)
         self.keryx("inbox", "--old")
         self.assertEqual(self.log_text("old"), before)
+
+
+class ARewordedRepeatIsNamed(unittest.TestCase):
+    def test_two_wordings_of_one_task_are_alike_and_a_neighbour_is_not(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            env = machine(tmp)
+            for slug, text in (("a", "Per-region cap for the checker (north back under a cap), tests first, level from data"),
+                               ("b", "Start date field in the incident form"),
+                               ("c", "checker: smaller pages for the export")):
+                self.assertEqual(cli(repo, ["log", "--slug", slug, "next", text, "w", "e", "safe"], env)[0], 0)
+            code, out, err = cli(repo, ["log", "--slug", "d", "next",
+                                        "checker: take north back in when the per-region rate cap is live", "w", "e",
+                                        "safe"], env)
+            self.assertEqual(code, 0, out + err)
+            self.assertRegex(out, r"(?m)^alike     a row 1: ")
+            self.assertNotRegex(out, r"(?m)^alike     [bc] row")
 
 
 if __name__ == "__main__":

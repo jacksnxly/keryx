@@ -2797,10 +2797,9 @@ _FROM_SPEC = re.compile(r"([a-z0-9][a-z0-9-]{0,60}):([1-9]\d*)")
 _INTAKE_REF = re.compile(r"(?<![a-z0-9-])([a-z0-9][a-z0-9-]{0,60})(?: row |:|#)([1-9]\d*)\b")
 _TEXT_DATE = re.compile(r"(?<!\d)(\d{4}-\d{2}-\d{2})(?!\d)")
 _WORD = re.compile(r"[a-z0-9]{2,}")
-# Weighted overlap of half the words. A follow-up and a reworded next row about the same rate limit land
-# well above this; a row that only shares an ordinary word lands below it, so a repeat is named and an
-# unrelated row is not.
-ALIKE_MIN = 0.5
+# Weighted overlap. In a repository with 614 open rows the reworded repeats scored 0.26 to 0.71, and below 0.25
+# nearly every pair was two different tasks. The hint never stops a row, so it leans towards naming one.
+ALIKE_MIN = 0.25
 DEFAULT_FOLLOWUP_DAYS = 14
 
 
