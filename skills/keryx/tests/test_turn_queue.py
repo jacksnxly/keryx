@@ -1,6 +1,7 @@
 """Who gets the next place: first come, first served per kind; `--first` goes before everything that waits; `turn status`
 lists who waits, since when and why; a kind with a memory setting takes one waiting command per label."""
 
+import contextlib
 import fcntl
 import json
 import os
@@ -145,6 +146,75 @@ class Queue(unittest.TestCase):
         self.assertTrue(frozen.exists())  # it keeps its turn for when it goes on
         self.ticket("one", 3, beat="soon")
         self.assertEqual(self.turn("one", "--wait", "0", "--", "true")[0], 0)
+
+    def lock(self, name):
+        """A lock another process holds; returns what lets go of it."""
+        self.places.mkdir(exist_ok=True)
+        fd = os.open(self.places / name, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return lambda: os.close(fd)
+
+    def test_a_wait_that_ended_behind_the_queue_lock_runs_nothing(self):
+        for wait in ("0", "1"):
+            with self.subTest(wait=wait):
+                let_go = self.lock("one.queue")
+                late = self.start("one", "--wait", wait, "--", "touch", str(self.tmp / "ran"))
+                time.sleep(3.5)
+                let_go()
+                self.assertEqual(late.wait(timeout=10), 75)
+                self.assertFalse((self.tmp / "ran").exists())
+
+    def test_a_process_frozen_while_it_looks_blocks_nobody_for_long(self):
+        self.addCleanup(self.lock("one.queue"))
+        began = time.monotonic()
+        both = [self.start("one", "--wait", "40", "--", "true") for _ in range(2)]
+        self.assertEqual([p.wait(timeout=30) for p in both], [0, 0])
+        self.assertLess(time.monotonic() - began, 20)
+        self.assertEqual(self.turn("one", "--wait", "0", "--", "true")[0], 0)
+
+    def test_a_frozen_waiter_still_counts_for_its_label(self):
+        for label in ("lane", "lane-b"):
+            self.hold("heavy", label)
+        self.ticket("heavy", 1, age=600, label="lane", pid=4242)
+        code, _, err = self.turn("heavy", "--as", "lane", "--", "true")
+        self.assertEqual(code, 75)
+        self.assertIn("(pid 4242, not answering)", err)
+
+    def test_a_lane_may_be_called_unknown(self):
+        for label in ("lane", "lane-b"):
+            self.hold("heavy", label)
+        self.start("heavy", "--", "true").stderr.readline()  # nameless, shown as unknown
+        self.wait("heavy", "unknown")
+        self.assertEqual(self.turn("heavy", "--as", "unknown", "--", "true")[0], 75)
+
+    def test_status_sees_a_command_that_stops_waiting_and_starts(self):
+        ticket = self.ticket("one", 1)
+        let_go = self.lock("one.queue")
+        status = self.start("status")
+        time.sleep(1)
+        self.addCleanup(self.lock("one.1.lock"))
+        ticket.unlink()
+        let_go()
+        self.assertEqual(status.communicate(timeout=10)[0], "one.1: unknown\n")
+
+    def test_a_ticket_that_cannot_be_written_is_an_error_not_a_lost_turn(self):
+        self.hold("one", "holder")
+        script = ("import os, resource, sys; resource.setrlimit(resource.RLIMIT_FSIZE, (100, 100)); "
+                  "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])")
+        run = subprocess.run([sys.executable, "-c", script, str(KERYX), "turn", "one", "--wait", "3", "--", "true"],
+                             env=self.env, cwd=self.tmp, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 1, run.stderr)
+        self.assertIn("cannot write", run.stderr)
+        self.assertEqual(self.tickets(), [])
+
+    def test_a_waiter_keeps_showing_that_it_is_alive(self):
+        self.hold("one", "holder")
+        self.wait("one", "a")
+        def beat():
+            with contextlib.suppress(ValueError):  # read in the middle of a write
+                return json.loads((self.places / "one.1.wait").read_text())["beat"]
+        first = beat()
+        self.until(lambda: (beat() or 0) >= (first or 0) + 1, "it stopped telling")
 
     def test_a_waiter_that_leaves_gives_up_its_turn(self):
         _, up = self.hold("one", "holder")

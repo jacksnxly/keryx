@@ -379,8 +379,8 @@ class Turns(unittest.TestCase):
             free.append((9, 1))
         with mock.patch.object(turn.time, "monotonic", lambda: clock[0]), mock.patch.object(turn.time, "sleep", sleep), \
                 mock.patch.object(turn, "take_place", lambda *a: free[0] if free else None), \
-                self.assertRaises(turn.PlaceDenied):
-            turn.wait_place(Path("/x"), "k", turn.Kind(), 1)
+                tempfile.TemporaryDirectory() as tmp, self.assertRaises(turn.PlaceDenied):
+            turn.wait_place(Path(tmp), "k", turn.Kind(), turn.Request(False, "k", 1, "me", ("true",)), "me")
 
 
 if __name__ == "__main__":

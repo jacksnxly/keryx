@@ -6,7 +6,7 @@ The place is a file lock on this process, so it is free again when this process
 ends, also after a crash. The command does not hold that lock.
 
 Who waits has a ticket, KIND.N.wait, locked by the waiting process as long as it lives and rewritten at every look, so
-a waiter that died or was stopped holds nobody up. The lowest number goes first, `--first` before all others. Looking,
+a waiter that died holds nobody up, and one that was stopped only for SILENT seconds. The lowest number goes first, `--first` before all others. Looking,
 taking a place and taking a ticket happen under KIND.queue, one process at a time.
 """
 
@@ -36,7 +36,8 @@ _PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\*")
 _LOCK_NAME = re.compile(r"(?P<kind>[A-Za-z0-9][A-Za-z0-9._-]*)\.(?P<n>[1-9][0-9]*)\.lock")
 _TICKET = re.compile(r"(?P<kind>[A-Za-z0-9][A-Za-z0-9._-]*)\.(?P<n>[1-9][0-9]*)\.wait")
 SILENT = 60  # seconds without a look after which a waiter no longer holds up the ones behind it
-NO_LABEL = "unknown"
+STUCK = 5  # seconds one process may keep a queue's own lock before another takes over
+NO_LABEL = "unknown"  # shown for a command without --as outside tmux
 WHY = {"place": "no place", "memory": "too little free memory"}
 _BUSY = {errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES}
 _OPEN_FLAGS = os.O_CLOEXEC if hasattr(os, "O_CLOEXEC") else 0
@@ -103,7 +104,7 @@ class Waiter:
     def __init__(self, number: int, data: dict[str, object]):
         self.number = number
         self.first = data.get("first") is True
-        self.label = str(data.get("label", NO_LABEL))
+        self.label = data.get("label")
         self.since = str(data.get("since", "?"))
         self.pid = str(data.get("pid", "?"))
         self.program = str(data.get("program", "?"))
@@ -341,17 +342,44 @@ def take_place(directory: Path, kind: str, places: int) -> tuple[int, int] | Non
     return None
 
 
+def _lock_holder(path: Path) -> tuple[int, bytes] | None:
+    """What tells one hold of a queue lock from the next: the file, and what its holder wrote into it."""
+    try:
+        return path.stat().st_ino, path.read_bytes()
+    except OSError:
+        return None
+
+
 @contextlib.contextmanager
 def queue_lock(directory: Path, kind: str, until: float) -> Iterator[None]:
-    """One process at a time looks at a kind's queue. Held for a moment only, never while waiting."""
+    """One process at a time looks at a kind's queue. Held for a moment only, never while waiting.
+
+    A process frozen in that moment would block the kind, so after STUCK seconds of one and the same hold the lock file
+    is replaced. The places have locks of their own: the worst a holder that wakes up later can do is go out of order.
+    """
+    path = directory / f"{kind}.queue"
+    seen, since = None, time.monotonic()
     while True:
-        fd = try_lock(directory / f"{kind}.queue")
+        fd = try_lock(path)
         if fd is not None:
-            break
-        if time.monotonic() >= until:
+            holder = _lock_holder(path)
+            if holder is not None and holder[0] == os.fstat(fd).st_ino:
+                break
+            release(fd)  # replaced while we took it
+            continue
+        now = time.monotonic()
+        if now >= until:
             raise QueueBusy
+        holder = _lock_holder(path)
+        if holder != seen:
+            seen, since = holder, now
+        elif holder is not None and now - since > STUCK:
+            with contextlib.suppress(OSError):
+                path.unlink()
         time.sleep(0.01)
     try:
+        with contextlib.suppress(OSError):
+            os.pwrite(fd, f"{os.getpid():>10} {time.monotonic():>20.6f}\n".encode(), 0)
         yield
     finally:
         release(fd)
@@ -385,18 +413,24 @@ class Ticket:
 
     def __init__(self, directory: Path, kind: str, facts: dict[str, object]):
         self.number = max(ticket_numbers(directory, kind), default=0) + 1
-        self.path = directory / f"{kind}.{self.number}.wait"
         self.facts = facts
-        try:
-            self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _OPEN_FLAGS, 0o600)
-            fcntl.flock(self.fd, fcntl.LOCK_EX)
-        except OSError as exc:
-            raise SettingsError(f"turns: cannot write {self.path} ({exc})") from None
+        while True:
+            self.path = directory / f"{kind}.{self.number}.wait"
+            try:
+                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_RDWR | _OPEN_FLAGS, 0o600)
+                fcntl.flock(self.fd, fcntl.LOCK_EX)
+                return
+            except FileExistsError:
+                self.number += 1
+            except OSError as exc:
+                raise SettingsError(f"turns: cannot write {self.path} ({exc})") from None
 
     def write(self, reason: str) -> None:
-        text = json.dumps({**self.facts, "reason": reason, "beat": round(time.monotonic(), 1)}) + "\n"
+        text = (json.dumps({**self.facts, "reason": reason, "beat": round(time.monotonic(), 1)}) + "\n").encode()
         try:
-            os.ftruncate(self.fd, os.pwrite(self.fd, text.encode(), 0))
+            if os.pwrite(self.fd, text, 0) != len(text):
+                raise OSError("only a part was written")
+            os.ftruncate(self.fd, len(text))
         except OSError as exc:
             raise SettingsError(f"turns: cannot write {self.path} ({exc})") from None
 
@@ -417,10 +451,10 @@ def try_place(directory: Path, kind: str, spec: Kind, ahead: int) -> tuple[tuple
     return None, "place" if enough else "memory"
 
 
-def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str) -> tuple[int, int]:
+def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str | None) -> tuple[int, int]:
     started = time.monotonic()
     deadline = started + req.wait
-    one_per_label = (spec.min_free_mb is not None or spec.max_mem_mb is not None) and label != NO_LABEL
+    one_per_label = (spec.min_free_mb is not None or spec.max_mem_mb is not None) and label is not None
     facts = {"label": label, "since": _clock(), "pid": os.getpid(), "program": Path(req.cmd[0]).name or req.cmd[0],
              "first": req.first}
     ticket: Ticket | None = None
@@ -428,14 +462,14 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str)
     announced = False
     try:
         while True:
-            if ticket is not None and time.monotonic() > deadline + 1:  # woke far too late: the wait is over, free place or not
-                raise PlaceDenied(reason == "memory")
             try:
-                with queue_lock(directory, kind, max(deadline, time.monotonic() + 5)):
+                with queue_lock(directory, kind, deadline + 1):
+                    if time.monotonic() > deadline + 1:  # looks far too late: the wait is over, free place or not
+                        raise PlaceDenied(reason == "memory")
                     queue = [w for w in read_queue(directory, kind, sweep=True)
-                             if w.answers and (ticket is None or w.number != ticket.number)]
+                             if ticket is None or w.number != ticket.number]
                     mine = (not req.first, ticket.number if ticket is not None else float("inf"))
-                    ahead = sum(w.order() < mine for w in queue)
+                    ahead = sum(w.answers and w.order() < mine for w in queue)
                     got, reason = try_place(directory, kind, spec, ahead)
                     if got is not None:
                         if ticket is not None:  # inside the lock: nobody sees this command wait and run
@@ -453,7 +487,7 @@ def wait_place(directory: Path, kind: str, spec: Kind, req: Request, label: str)
                         ticket = Ticket(directory, kind, facts)
                     ticket.write(reason)
             except QueueBusy:
-                raise PlaceDenied(False) from None
+                raise PlaceDenied(reason == "memory") from None
             if not announced:  # outside the lock: a caller that does not read this must not hold up the others
                 said = "free memory" if reason == "memory" else f"a {kind} place"
                 print(f"keryx: waiting for {said}{f', {ahead} ahead' if ahead else ''}", file=sys.stderr, flush=True)
@@ -468,14 +502,14 @@ def _clock() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%H:%M:%SZ")
 
 
-def _one_line(label: str) -> str:
-    return label.replace("\r", " ").replace("\n", " ").strip() or NO_LABEL
+def _one_line(label: str | None) -> str | None:
+    return (label or "").replace("\r", " ").replace("\n", " ").strip() or None
 
 
-def session_label() -> str:
-    """The tmux window when this shell is inside tmux; otherwise the holder is unknown."""
+def session_label() -> str | None:
+    """The tmux window when this shell is inside tmux; otherwise there is none."""
     if not os.environ.get("TMUX"):
-        return NO_LABEL
+        return None
     # Without a pane tmux answers for the window somebody is looking at, which is another session's.
     pane = os.environ.get("TMUX_PANE")
     target = ["-t", pane] if pane else []
@@ -486,10 +520,10 @@ def session_label() -> str:
             text=True, timeout=2, check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return NO_LABEL
+        return None
     lines = proc.stdout.splitlines()
     if proc.returncode != 0 or len(lines) != 1 or not lines[0].strip():
-        return NO_LABEL
+        return None
     return lines[0].strip()
 
 
@@ -574,40 +608,46 @@ def lock_is_held(path: Path) -> bool:
         os.close(fd)
 
 
-def status_report(directory: Path) -> str:
-    """Who holds a place, then who waits, next one first."""
-    rows: list[tuple[str, int, str]] = []
-    try:
-        names = list(directory.iterdir())
-    except OSError:
-        return "all free\n"
-    for path in names:
-        match = _LOCK_NAME.fullmatch(path.name)
-        if match is None or not lock_is_held(path):
+def _kind_status(directory: Path, kind: str) -> tuple[list[str], list[str]]:
+    """The holders of a kind and its waiters. The waiters first, so a command that starts meanwhile is not missed."""
+    waiting = []
+    for place, w in enumerate(read_queue(directory, kind, sweep=False), 1):
+        why = WHY.get(w.reason, WHY["place"]) if w.answers else "not answering, skipped"
+        waiting.append(f"waiting {kind} {place}: {w.label or NO_LABEL} since {w.since} pid {w.pid} ({w.program})"
+                       f"{', --first' if w.first else ''}: {why}")
+    holding = []
+    found = [_LOCK_NAME.fullmatch(name) for name in os.listdir(directory)]
+    for number in sorted(int(m.group("n")) for m in found if m is not None and m.group("kind") == kind):
+        if not lock_is_held(directory / f"{kind}.{number}.lock"):
             continue
-        kind = match.group("kind")
-        number = int(match.group("n"))
-        info = directory / f"{kind}.{number}.info"
         try:
-            lines = info.read_text(encoding="utf-8", errors="replace").splitlines()
+            lines = (directory / f"{kind}.{number}.info").read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             lines = []
-        body = lines[0] if lines and lines[0].strip() else "unknown"
-        rows.append((kind, number, f"{kind}.{number}: {body}"))
-    rows.sort(key=lambda item: (item[0], item[1]))
-    lines = [item[2] for item in rows]
-    tickets = [_TICKET.fullmatch(path.name) for path in names]
-    for kind in sorted({m.group("kind") for m in tickets if m is not None}):
+        holding.append(f"{kind}.{number}: {lines[0] if lines and lines[0].strip() else NO_LABEL}")
+    return holding, waiting
+
+
+def status_report(directory: Path) -> str:
+    """Who holds a place, then who waits, next one first."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return "all free\n"
+    holding: list[str] = []
+    waiting: list[str] = []
+    found = [_LOCK_NAME.fullmatch(name) or _TICKET.fullmatch(name) for name in names]
+    for kind in sorted({m.group("kind") for m in found if m is not None}):
         try:
+            if f"{kind}.queue" not in names:
+                raise QueueBusy  # only shell scripts use it, or an older version: there is no queue to lock
             with queue_lock(directory, kind, time.monotonic() + 2):
-                queue = read_queue(directory, kind, sweep=False)
+                rows = _kind_status(directory, kind)
         except QueueBusy:
-            queue = read_queue(directory, kind, sweep=False)
-        for place, w in enumerate(queue, 1):
-            why = WHY.get(w.reason, "no place") if w.answers else "not answering, skipped"
-            lines.append(f"waiting {kind} {place}: {w.label} since {w.since} pid {w.pid} ({w.program})"
-                         f"{', --first' if w.first else ''}: {why}")
-    return "\n".join(lines or ["all free"]) + "\n"
+            rows = _kind_status(directory, kind)
+        holding += rows[0]
+        waiting += rows[1]
+    return "\n".join([*holding, *waiting] or ["all free"]) + "\n"
 
 
 def _finish(code: int) -> int:
@@ -647,7 +687,8 @@ def run(directory: Path, kind: str, spec: Kind, req: Request) -> int:
             fd, place = wait_place(directory, kind, spec, req, label)
         except AlreadyWaiting as twin:
             w = twin.waiter
-            print(f"keryx: {label} already waits for {kind} since {w.since} (pid {w.pid}); nothing ran"
+            print(f"keryx: {label} already waits for {kind} since {w.since} (pid {w.pid}"
+                  f"{'' if w.answers else ', not answering'}); nothing ran"
                   f"{'; stop that one to go first' if req.first and not w.first else ''}", file=sys.stderr)
             return 75
         except PlaceDenied as denied:
@@ -658,7 +699,7 @@ def run(directory: Path, kind: str, spec: Kind, req: Request) -> int:
             return 75
         info = directory / f"{kind}.{place}.info"
         launch["on"] = True
-        proc = start_command(req.cmd, spec.nice, info, label, spec.max_mem_mb)
+        proc = start_command(req.cmd, spec.nice, info, label or NO_LABEL, spec.max_mem_mb)
         pending["proc"] = proc
         launch["on"] = False
         signaled = launch["sig"]

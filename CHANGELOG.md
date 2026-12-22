@@ -4,7 +4,7 @@
 
 - **`turn` has a queue.** A free place went to whichever waiting command looked first, so a production fix could wait behind extra work. Now the first to come is the first served, per kind. `--first`, for a production fix or a hotfix, goes before everything that waits and stops nothing that runs. A waiter that died is skipped at once, one that was stopped after a minute.
 - **`turn status` lists who waits**, next one first, since when and why: no place, or too little free memory.
-- **One waiting command per label** for a kind with a memory setting (`minFreeMb` or `maxMemMb`): the second is told at once which one already waits, and exits 75. What runs does not count, and neither does a command without a label outside tmux.
+- **One waiting command per label** for a kind with a memory setting (`minFreeMb` or `maxMemMb`): the second is told at once which one already waits, and exits 75. What runs, or can start at once, does not count, and neither does a command without a label outside tmux.
 - The settings are the same. A shell script that locks the place files with `flock` still shares the places, but does not stand in the queue.
 
 ## 1.10.1 — 2026-12-22
