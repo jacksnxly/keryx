@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.12.0 — 2026-12-30
 
 - `summary.json` format 1 now includes the run’s `title` and `pull` so a display can show when the run first mentioned the pull request (`pull.at`) and link to it even after the run reopens.
 
