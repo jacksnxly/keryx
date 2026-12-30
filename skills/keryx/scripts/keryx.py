@@ -344,8 +344,11 @@ def legacy_root() -> Path:
     return common_dir() / "cursor-loop"
 
 
+SLUG_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,60}")
+
+
 def slug_dir(slug: str, *, must_exist: bool = True) -> Path:
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,60}", slug):
+    if not SLUG_PATTERN.fullmatch(slug):
         raise LoopError("slug must be lowercase letters, digits and dashes (1-61 chars)")
     d = state_root() / slug
     try:
@@ -2039,13 +2042,21 @@ def looks_secret(text: str) -> bool:
     return _has_credential(text) or _OPAQUE_RUN.search(text) is not None
 
 
-def _has_credential(text: str) -> bool:
-    for m in re.finditer(r"([A-Za-z_][\w.-]*)\s*[=:]\s*(\S+)", text):
-        if SECRET_ENV.search(m.group(1)):
+def _summary_secret_name(name: str) -> bool:
+    # Split camelCase and acronym boundaries (accessToken, APIKey) before folding case.
+    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
+    parts = re.split(r"[_ .-]+", words.lower())
+    secret_parts = {"key", "apikey", "token", "secret", "password", "passwd", "passphrase", "credential"}
+    return any(part.removesuffix("s") in secret_parts for part in parts)
+
+
+def _has_credential(text: str, *, summary: bool = False) -> bool:
+    secret_name = _summary_secret_name if summary else SECRET_ENV.search
+    for m in re.finditer(r"([A-Za-z_][\w.-]*)\s*[=:]\s*(?=\S)", text):
+        if secret_name(m.group(1)):
             return True
-    if re.search(r"(?:ghp_|github_pat_|sk-|xox|AKIA|glpat-)[A-Za-z0-9_-]{16,}", text):
-        return True
-    return False
+    boundary = r"(?<![A-Za-z0-9])" if summary else ""
+    return re.search(boundary + r"(?:ghp_|github_pat_|sk-|xox|AKIA|glpat-)[A-Za-z0-9_-]{16,}", text) is not None
 
 
 def memory_file(scope: str, environ: dict) -> Path | None:
@@ -4422,10 +4433,14 @@ TOOL_S = 60 * 60  # one shell or tool call running this long is a hang (a server
 RESULT_GRACE_S = 60  # the CLI can report its result and never exit (a known Cursor issue): stop it after this
 
 
+def _redact_urls_and_flags(text: str) -> str:
+    text = re.sub(r"([a-zA-Z][\w+.-]*://)[^/\s:@]+:[^@\s]+@", r"\1***@", text)
+    return re.sub(r"(?i)(--(?:password|token|api[-_]?key|secret)[= ])\S+", r"\1***", text)
+
+
 def redact(text: str) -> str:
     """Masks credentials in a process line: URL passwords, --token style flags, KEY=value pairs."""
-    text = re.sub(r"([a-zA-Z][\w+.-]*://)[^/\s:@]+:[^@\s]+@", r"\1***@", text)
-    text = re.sub(r"(?i)(--(?:password|token|api[-_]?key|secret)[= ])\S+", r"\1***", text)
+    text = _redact_urls_and_flags(text)
     return re.sub(r"(?i)\b(\w*(?:password|passwd|token|secret|api[_-]?key)\w*=)\S+", r"\1***", text)
 
 
@@ -7432,9 +7447,9 @@ def _summary_changed(d: Path, event: str = "", **fields) -> None:
 
 def _summary_line(value: str, limit: int = 200) -> str:
     line = _one_line(value)
-    text = redact(line)
+    text = _redact_urls_and_flags(line)
     # A token prefix can end in a dash immediately before a hex word.
-    if _has_credential(text):
+    if _has_credential(text, summary=True):
         return "[redacted]"
     text = re.sub(r"\b(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\b", lambda m: m[0][:12], text)
     if _OPAQUE_RUN.search(text):
@@ -7519,7 +7534,9 @@ def _write_summary(d: Path, *, claim_lane: bool = True, event: str = "", report:
     checks = [c for n, c in rows if n not in replaced and c[1] in {"check", "qa", "probe"}][-8:]
     qa = qa_file(d, roots=[d.parent])
     data = {
-        "v": 1, "repo": _summary_line(root.name), "slug": _summary_line(d.name),
+        "v": 1,
+        "repo": root.name if re.fullmatch(r"[a-zA-Z0-9._-]+", root.name) else _summary_line(root.name),
+        "slug": d.name if SLUG_PATTERN.fullmatch(d.name) else _summary_line(d.name),
         "lane": _summary_lane(old, claim=claim_lane),
         "updatedAt": now(), "size": run_size(rows),
         "steps": [{"name": _summary_line(s["name"]), "state": s["status"],
@@ -8307,9 +8324,10 @@ def main(argv=None) -> int:
             return handler(args)
         finally:
             _summary_updates.reset(token)
+            own_slug = None if args.cmd == "answer" else getattr(args, "slug", None)
             for folder, change in updates.items():
                 with contextlib.suppress(Exception):
-                    _write_summary(folder, claim_lane=args.cmd != "answer", **change)
+                    _write_summary(folder, claim_lane=folder.name == own_slug, **change)
     except LoopError as exc:
         print(f"keryx: {exc}", file=sys.stderr)
         return 1
