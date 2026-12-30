@@ -47,7 +47,7 @@ class Summary(unittest.TestCase):
         data = self.summary()
         self.assertEqual(data, dict(v=1, repo=self.repo.name, slug="demo", size="M", lane=None,
                                     updatedAt=data["updatedAt"], checks=[], review=None, qa=False,
-                                    report=None, finished=None, waiting=0, steps=[
+                                    report=None, finished=None, pull=None, waiting=0, steps=[
                                         dict(name="Build", state="todo", note=""),
                                         dict(name="Test", state="todo", note="")]))
         self.assertRegex(data["updatedAt"], r"^\d{4}-.*Z$")
@@ -57,6 +57,78 @@ class Summary(unittest.TestCase):
         for status in ("running", "failed", "done"):
             self.call("step", "1", status, "--note", "first\npart")
             self.assertEqual(self.summary()["steps"][0], dict(name="Build", state=status, note="first part"))
+
+    def test_pull_phases_and_columns(self):
+        for phase, column, ref, number in [
+                ("merge", 0, "PR 7", 7), ("ship", 1, "PR #23", 23),
+                ("deploy", 2, "pull request 456", 456), ("release", 3, "(#5678)", 5678),
+                ("ci", 0, "PR 67890", 67890), ("finish", 1, "#789012", 789012)]:
+            with self.subTest(phase=phase):
+                cells = ["-", "-", "-", "-"]
+                cells[column] = ref
+                keryx.append_log_rows(self.d, [(phase, *cells)])
+                keryx._write_summary(self.d)
+                self.assertEqual(self.summary()["pull"], dict(number=number, url=None))
+
+    def test_pull_uses_only_this_runs_latest_active_shipping_row(self):
+        keryx.append_log_rows(state(self.repo, "other"), [("merge", "#55", "-", "-", "-")])
+        keryx.append_log_rows(self.d, [
+            ("ship", "#21", "-", "-", "-"), ("merge", "PR 32", "-", "-", "#32"),
+            ("ci", "PR 43", "-", "-", "-"), ("ruling", "replaces row 3", "-", "-", "-"),
+            ("review", "#54", "-", "-", "-"), ("finish", "row 65", "-", "-", "-")])
+        keryx._write_summary(self.d)
+        self.assertEqual(self.summary()["pull"], dict(number=32, url=None))
+
+    def test_pull_ignores_non_references(self):
+        for text in ("row 12", "issue #12", "step #12", "word#12", "xPR 12", "#12px",
+                     "out/#12/file", "bin/PR 12", "#1234567", "#123abc", "v2.3#12",
+                     "#12.3", "PR 12.4", "https://example.org/a/b/pull/12"):
+            with self.subTest(text=text):
+                keryx.append_log_rows(self.d, [("ship", text, "-", "-", "-")])
+                keryx._write_summary(self.d)
+                self.assertIsNone(self.summary()["pull"])
+
+    def test_pull_conflict_stops_at_deciding_row(self):
+        self.call("log", "ship", "#41", "-", "-", "-")
+        self.call("log", "merge", "PR 52", "-", "-", "pull request 63")
+        self.assertIsNone(self.summary()["pull"])
+
+    def test_pull_address_must_match_origin(self):
+        self.git("remote", "add", "origin", "git@github.com:cloudlet/pebble.git")
+        url = "https://github.com/cloudlet/pebble/pull/47"
+        self.call("log", "merge", "PR #47", "-", url, "-")
+        self.assertEqual(self.summary()["pull"], dict(number=47, url=url))
+        for foreign in ("cloudlet/stone", "rainbow/pebble"):
+            with self.subTest(foreign=foreign):
+                self.call("log", "ship", f"https://github.com/{foreign}/pull/98", "-", "-", "-")
+                self.assertIsNone(self.summary()["pull"])
+
+    def test_pull_link_from_origin(self):
+        for remote in ("git@github.com:cloudlet/pebble", "ssh://git@github.com/cloudlet/pebble.git",
+                       "https://github.com/cloudlet/pebble", "https://sample:dummy@github.com/cloudlet/pebble.git",
+                       "https://elsewhere.example/cloudlet/pebble.git", "invalid"):
+            with self.subTest(remote=remote):
+                self.git("config", "remote.origin.url", remote)
+                self.call("log", "ci", "passed (#81)", "-", "-", "-")
+                url = "https://github.com/cloudlet/pebble/pull/81" if "github.com" in remote else None
+                self.assertNotIn("dummy", self.path.read_text())
+                self.assertEqual(self.summary()["pull"], dict(number=81, url=url))
+
+    def test_pull_origin_failure_is_local_and_best_effort(self):
+        keryx.append_log_rows(self.d, [("merge", "PR 76", "-", "-", "-")] * 10)
+        with mock.patch("subprocess.run", side_effect=OSError) as run:
+            keryx._write_summary(self.d)
+        self.assertLessEqual(run.call_count, 1)
+        self.assertEqual(self.summary()["pull"], dict(number=76, url=None))
+
+    def test_pull_survives_reopen(self):
+        self.call("log", "size", "S", "-", "-", "-")
+        self.call("steps", "Build", "Test")
+        self.call("log", "finish", "merged PR 82", "-", "-", "ok")
+        self.call("finish", "--head", self.head)
+        self.call("step", "1", "running")
+        self.assertIsNone(self.summary()["finished"])
+        self.assertEqual(self.summary()["pull"], dict(number=82, url=None))
 
     def test_lane_last_writer_and_bad_cache(self):
         self.call("ask", "Ready?", env={"CLAUDE_CODE_SESSION_ID": "a" * 81, "TMUX_PANE": "%１"})
