@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `summary.json` format 1 now includes `pull` so a display can link to the run’s pull request even after the run reopens.
+
 - **Run summary.** A display can match an agent to its run from `<state>/summary.json`. Format 1 records the session and pane, plan, recent checks, review counts, QA, report, open questions and finish status in at most 32 KiB.
 
 ## 1.11.1 — 2026-12-22

@@ -112,6 +112,7 @@ import contextlib
 import contextvars
 import datetime as dt
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -7520,7 +7521,58 @@ def _summary_report(d: Path, root: Path, old: dict) -> str | None:
     return max(found, default=None)
 
 
-def _write_summary(d: Path, *, claim_lane: bool = True, event: str = "", report: str | None = None) -> None:
+def _github_origin(root: Path) -> str | None:
+    """Resolve the fetch URL locally. Publish only its validated owner and repository."""
+    try:
+        remote = git("remote", "get-url", "origin", cwd=root)
+    except (LoopError, OSError, UnicodeError):
+        return None
+    match = re.fullmatch(
+        r"(?:git@github\.com:|ssh://git@github\.com(?::22)?/|https://(?:[^@/?#\s]+@)?github\.com(?::443)?/)"
+        r"([a-z0-9-]+/[a-z0-9_.-]+?)(?:\.git)?/?", remote, re.I)
+    return f"https://github.com/{match[1]}" if match else None
+
+
+_PULL_REF = re.compile(
+    r"(?<![\w/\\.-])"
+    r"(?:(?P<base>https://github\.com/[a-z0-9-]+/[a-z0-9_.-]+)/pull/"
+    r"|(?:PR|pull request)\s+#?|#)"
+    r"(?P<number>[0-9]{1,6})(?(base)/?)(?![\w/\\-]|\.\d)", re.I)
+_NON_PULL_LABEL = re.compile(
+    r"\b(?:issue|step|row|colou?r|hex|background|border|fill|stroke)\s*[:=]?\s*$"
+    r"|\b(?:[\w-]*shadow|border|background|outline)\s*:[^;{}]*$|https?://\S*$", re.I)
+
+
+def _pull_refs(cell: str):
+    for match in _PULL_REF.finditer(cell):
+        if match[0].startswith("#") and _NON_PULL_LABEL.search(cell, 0, match.start()):
+            continue
+        yield match
+
+
+def _summary_pull(rows: list, replaced: set[int], root: Path, origin) -> dict | None:
+    for n, cells in reversed(rows):
+        if n in replaced or cells[1] not in {"merge", "ship", "deploy", "release", "ci", "finish"}:
+            continue
+        refs = [ref for cell in cells[2:] for ref in _pull_refs(cell)]
+        if not refs:
+            continue
+        numbers = {int(m["number"]) for m in refs}
+        if len(numbers) != 1:
+            return None
+        number = numbers.pop()
+        base = origin(root)
+        addresses = [ref for ref in refs if ref["base"]]
+        if addresses:
+            if not base or any(ref["base"].lower() != base.lower() for ref in addresses):
+                return None
+            return {"number": number, "url": addresses[0][0].rstrip("/")}
+        return {"number": number, "url": f"{base}/pull/{number}" if base else None}
+    return None
+
+
+def _write_summary(d: Path, *, claim_lane: bool = True, event: str = "", report: str | None = None,
+                   origin=_github_origin) -> None:
     rows = read_log_rows(d)
     if not rows:
         return
@@ -7543,6 +7595,7 @@ def _write_summary(d: Path, *, claim_lane: bool = True, event: str = "", report:
                     "at": _summary_line(c[0])} for c in checks],
         "review": _summary_review(d), "qa": qa.is_file() and bool(qa.read_text().strip()),
         "report": report or _summary_report(d, root, old),
+        "pull": _summary_pull(rows, replaced, root, origin),
         "finished": _summary_finished(d, rows, old, event), "waiting": len(_open_questions(rows)),
     }
     # Keep every selected step even when JSON escaping or multibyte characters fill the byte budget.
@@ -8323,9 +8376,10 @@ def main(argv=None) -> int:
         finally:
             _summary_updates.reset(token)
             own_slug = None if args.cmd == "answer" else getattr(args, "slug", None)
+            origin = functools.cache(_github_origin)  # A command can publish several runs in this repository.
             for folder, change in updates.items():
                 with contextlib.suppress(Exception):
-                    _write_summary(folder, claim_lane=folder.name == own_slug, **change)
+                    _write_summary(folder, claim_lane=folder.name == own_slug, origin=origin, **change)
     except LoopError as exc:
         print(f"keryx: {exc}", file=sys.stderr)
         return 1
