@@ -109,6 +109,7 @@ import argparse
 import base64
 import calendar
 import contextlib
+import contextvars
 import datetime as dt
 import fnmatch
 import hashlib
@@ -463,6 +464,7 @@ def append_log_rows(d: Path, rows: list[tuple[str, str, str, str, str]]) -> None
             if os.fstat(fh.fileno()).st_size == start + written:  # without a lock, somebody's row may follow ours
                 os.ftruncate(fh.fileno(), start)
             raise LoopError(f"could not write {d / 'decisions.tsv'}: the disk is full; nothing was logged")
+    _summary_changed(d)
 
 
 def rounds(d: Path) -> list[Path]:
@@ -538,13 +540,18 @@ def is_ruling(phase: str, decision: str) -> bool:
     return phase == "ruling" or decision.lower().startswith("ruling")
 
 
-def standing_rulings(rows: list[tuple[int, list[str]]]) -> list[tuple[int, list[str]]]:
-    """The rulings that still stand: no later row names one as the row it replaces."""
+def _replaced_rows(rows: list[tuple[int, list[str]]]) -> set[int]:
     replaced = set()
     for _, c in rows:
         m = REPLACES_ROW.search(c[2])
         if m:
             replaced.add(int(m.group(1)))
+    return replaced
+
+
+def standing_rulings(rows: list[tuple[int, list[str]]]) -> list[tuple[int, list[str]]]:
+    """The rulings that still stand: no later row names one as the row it replaces."""
+    replaced = _replaced_rows(rows)
     return [(n, c) for n, c in rows if is_ruling(c[1], c[2]) and n not in replaced]
 
 
@@ -602,12 +609,12 @@ def standing_followups(rows: list[tuple[int, list[str]]], rulings: list[tuple[in
     return [(slug, what) for slug, what in followup_rows(rows) if slug not in dropped]
 
 
-def run_folders(d: Path) -> list[Path]:
+def run_folders(d: Path, *, roots: list[Path] | None = None) -> list[Path]:
     """The run's own folder and its slices': every folder named <slug>-<name> beside it, in either layout, that
     the run itself names as a whole name (in its plan or in a cell of one of its rows) and whose log starts no
     earlier than this run's — a later, separate run that merely shares the prefix is not a slice. A run with
     no rows of its own counts no slices."""
-    return [d] + _later_prefix_folders(d)[0]
+    return [d] + _later_prefix_folders(d, roots=roots)[0]
 
 
 def unnamed_later_runs(d: Path) -> list[Path]:
@@ -682,6 +689,7 @@ def new_round(d: Path, prompt_file: str) -> Path:
     r = d / "rounds" / f"{len(rounds(d)) + 1:02d}"
     r.mkdir(parents=True, exist_ok=False)
     (r / "prompt.md").write_text(prompt)
+    _summary_changed(d, "reopen")
     return r
 
 
@@ -830,7 +838,7 @@ def inherited(d: Path, name: str) -> Path:
     return own
 
 
-def qa_file(d: Path) -> Path:
+def qa_file(d: Path, *, roots: list[Path] | None = None) -> Path:
     own = d / "qa" / "QA.md"
     if own.exists() or not d.parent.is_dir():
         return own
@@ -842,7 +850,7 @@ def qa_file(d: Path) -> Path:
     except OSError:
         return own
     for folder in candidates:
-        if d in run_folders(folder):
+        if d in run_folders(folder, roots=roots):
             candidate = folder / "qa" / "QA.md"
             if candidate.exists():
                 return candidate
@@ -2676,13 +2684,16 @@ def _write_limits(path: Path, data: dict) -> None:
 
 def _write_json_atomic(path: Path, data: dict, prefix: str) -> None:
     """Publish a JSON file by replacing it, so a reader never sees a torn write."""
+    _write_atomic(path, json.dumps(data, indent=2, sort_keys=True) + "\n", prefix)
+
+
+def _write_atomic(path: Path, text: str, prefix: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=path.parent)
     tmp = Path(tmp_name)
     try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump(data, handle, indent=2, sort_keys=True)
-            handle.write("\n")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -3117,12 +3128,12 @@ def _print_inbox(environ: dict, include_roots: bool, limit: int = 20, show_old: 
         print("inbox empty")
 
 
-def _run_questions(d: Path) -> list[tuple[int, list[str]]]:
+def _run_questions(d: Path, *, roots: list[Path] | None = None) -> list[tuple[int, list[str]]]:
     """The open questions of one run and of the slices it names — never another run's: a session shows what it
     asked, and `inbox` is the one list across runs (seen 2026-11-12: four parallel sessions each showed one run's
     ten questions, and the owner answered once and then told three more sessions "already answered")."""
     found = []
-    for folder in run_folders(d):
+    for folder in run_folders(d, roots=roots):
         try:
             rows = read_log_rows(folder)
         except (OSError, ValueError):
@@ -6528,9 +6539,13 @@ def parsed_reviews(d: Path) -> list[tuple[Path, dict]]:
     return parsed
 
 
-def covering_review(parsed: list[tuple[Path, dict]], final: str) -> tuple[Path, dict] | None:
+def covering_review(parsed: list[tuple[Path, dict]], final: str | None) -> tuple[Path, dict] | None:
     """The review that counts for `final`: among the well-formed ones whose reviewed head is an ancestor
     of it, the closest to it (ties: the file written last). Another line of history never counts."""
+    if final is None:  # A snapshot has no target commit. Never ask git for ancestry on this path.
+        return max((pair for pair in parsed if not pair[1]["problems"]),
+                   key=lambda pair: (pair[0].stat().st_mtime_ns, pair[0].name), default=None)
+
     def is_ancestor(sha: str) -> bool:
         return subprocess.run(["git", "merge-base", "--is-ancestor", sha, final],
                               capture_output=True).returncode == 0
@@ -6759,6 +6774,7 @@ def cmd_report(args) -> int:
         (top / name).parent.mkdir(parents=True, exist_ok=True)
         (top / name).write_text(text)
         print(top / name)
+    _summary_changed(d, report=None if local_report else name)
     return 0
 
 
@@ -6793,6 +6809,7 @@ def _save_finished(d: Path, slug: str, final: str, finish_rows: list[list[str]],
                 "reviews": [], "finishRows": len(finish_rows)}
     finished.update(data)
     save_json(d / "finished.json", finished)
+    _summary_changed(d, "finished")
     append_log(d, "done", "run finished", "the finish gate was met", f"head {final[:12]}",
                f"{len(finish_rows)} finish rows")
 
@@ -6861,6 +6878,11 @@ def _finish_umbrella(d: Path, slug: str, final: str, rows: list[tuple[int, list[
     return 0
 
 
+def _finish_rows(rows: list[tuple[int, list[str]]]) -> list[list[str]]:
+    return [c for _, c in rows if c[1].split("-")[0] == "finish"
+            and not c[2].startswith(ADAPTER_FINISH_ROWS)]
+
+
 def cmd_finish(args) -> int:
     """The run is finished only when its log has a finish row and a fresh, well-formed review covers the
     shipped head; the newest review on that line of history decides, and nothing older rescues it."""
@@ -6870,8 +6892,8 @@ def cmd_finish(args) -> int:
         raise LoopError(f"no run log at {log}")
     final = resolve_head(d, args.head)
     rows = read_log_rows(d)
-    finish_rows = [c for _, c in rows if c[1].split("-")[0] == "finish"
-                   and not c[2].startswith(ADAPTER_FINISH_ROWS)]
+    _summary_changed(d)
+    finish_rows = _finish_rows(rows)
     rulings = standing_rulings(rows)
     deferred = deferred_rows(rows)
     followups = standing_followups(rows, rulings)
@@ -7025,6 +7047,7 @@ def cmd_finish(args) -> int:
     if report is not None:
         finished["report"] = str(report)
     save_json(d / "finished.json", finished)
+    _summary_changed(d, "finished", report=report if isinstance(report, str) else None)
     append_log(d, "done", "run finished", "a finish row and a fresh review cover the shipped head",
                f"head {final[:12]}", f"{len(finish_rows)} finish rows")
     return 0
@@ -7385,12 +7408,138 @@ def cmd_inbox(args) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- run summary
+
+_summary_updates = contextvars.ContextVar("summary_updates", default=None)
+
+
+def _summary_changed(d: Path, event: str = "", **fields) -> None:
+    updates = _summary_updates.get()
+    if updates is None:  # standalone helpers have no command to publish for
+        return
+    change = updates.setdefault(d, {})
+    if event:
+        change["event"] = event
+    change.update(fields)
+
+
+def _summary_line(value: str, limit: int = 200) -> str:
+    line = _one_line(value)
+    text = redact(line)
+    if looks_secret(text):
+        return "[redacted]"
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _summary_lane(previous: dict) -> dict | None:
+    def valid(session, pane):
+        if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", session):
+            session = None
+        if not isinstance(pane, str) or not re.fullmatch(r"%[0-9]{1,199}", pane):
+            pane = None
+        if session or pane:
+            return {"sessionId": session, "pane": pane}
+        return None
+
+    lane = valid(os.environ.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("TMUX_PANE"))
+    old = previous.get("lane")
+    if lane is None and isinstance(old, dict):
+        lane = valid(old.get("sessionId"), old.get("pane"))
+    return lane
+
+
+def _summary_review(d: Path) -> dict | None:
+    valid = [(p, r) for p, r in parsed_reviews(d) if not r["problems"]]
+    latest = covering_review(valid, None)
+    if latest is None:
+        return None
+    path, review = latest
+    stamp = path.stat().st_mtime_ns
+    at = dt.datetime.fromtimestamp(stamp / 1e9, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {"head": review["head"], "at": at, "rounds": len(valid),
+            **{grade.lower(): count for grade, count in review["counts"].items()}}
+
+
+def _summary_finished(d: Path, rows: list, old: dict, event: str) -> dict | None:
+    record = _load_object(d / "finished.json")
+    if event == "reopen" or record.get("slug") != d.name:
+        return None
+    # A running step can be done again by the next write. Remember the reopening until another finish.
+    if (event != "finished" and old.get("v") == 1 and old.get("finished") is None
+            and (d / "finished.json").stat().st_mtime_ns <= (d / "summary.json").stat().st_mtime_ns):
+        return None
+    head = record.get("head")
+    at = record.get("finishedAt")
+    if not isinstance(head, str) or not re.fullmatch(r"[a-f0-9]{7,64}", head) or not _parse_stamp(at):
+        return None
+    # Later shipping rows have not yet passed the gate.
+    shipped = _finish_rows(rows)[:record["finishRows"]]
+    if not shipped:
+        return None
+    return {"head": head, "at": at, "text": _summary_line(shipped[-1][2])}
+
+
+def _summary_report(d: Path, root: Path, old: dict) -> str | None:
+    local = d / "REPORT.md"
+    if local.is_file():
+        return local.relative_to(root).as_posix()
+    name = rf"docs/keryx/\d{{4}}-\d{{2}}-\d{{2}}-{re.escape(d.name)}\.md"
+    found = [p.relative_to(root).as_posix() for p in (root / "docs/keryx").glob(f"*-{d.name}.md")
+             if re.fullmatch(name, p.relative_to(root).as_posix()) and p.is_file()]
+    # The report can be drafted in the executor's checkout and committed there.
+    previous = old.get("report")
+    if isinstance(previous, str) and re.fullmatch(name, previous):
+        found.append(previous)
+    return max(found, default=None)
+
+
+def _write_summary(d: Path, *, event: str = "", report: str | None = None) -> None:
+    rows = read_log_rows(d)
+    if not rows:
+        return
+    root = d.parents[2]
+    path = d / "summary.json"
+    old = _load_object(path)
+    steps = _steps_from_file(d / "steps.json") if (d / "steps.json").exists() else []
+    replaced = _replaced_rows(rows)
+    checks = [c for n, c in rows if n not in replaced and c[1] in {"check", "qa", "probe"}][-8:]
+    qa = qa_file(d, roots=[d.parent])
+    data = {
+        "v": 1, "repo": _summary_line(root.name), "slug": _summary_line(d.name), "lane": _summary_lane(old),
+        "updatedAt": now(), "size": run_size(rows),
+        "steps": [{"name": _summary_line(s["name"]), "state": s["status"],
+                   "note": _summary_line(s.get("note", ""))} for s in steps[:40]],
+        "checks": [{"kind": c[1], "text": _summary_line(c[2]), "result": _summary_line(c[5]),
+                    "at": _summary_line(c[0])} for c in checks],
+        "review": _summary_review(d), "qa": qa.is_file() and bool(qa.read_text().strip()),
+        "report": report or _summary_report(d, root, old),
+        "finished": _summary_finished(d, rows, old, event), "waiting": len(_run_questions(d, roots=[d.parent])),
+    }
+    # Keep every selected step even when JSON escaping or multibyte characters fill the byte budget.
+    limit = 200
+    while True:
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+        if len(text.encode("utf-8")) <= 32 * 1024:
+            _write_atomic(path, text, ".summary-")
+            return
+        limit //= 2
+        if not limit:
+            return
+        for step in data["steps"]:
+            for key in ("name", "note"):
+                step[key] = _summary_line(step[key], limit)
+
+
 def _steps_path(slug: str) -> Path:
     return slug_dir(slug, must_exist=False) / "steps.json"
 
 
 def _read_steps(slug: str) -> list[dict]:
-    path = _steps_path(slug)
+    return _steps_from_file(_steps_path(slug))
+
+
+def _steps_from_file(path: Path) -> list[dict]:
+    slug = path.parent.name
     if not path.exists():
         raise LoopError(f"no steps declared for {slug!r} (run keryx.py steps --slug {slug} NAME NAME…)")
     try:
@@ -7420,6 +7569,7 @@ def cmd_steps(args) -> int:
         step = old.get(name, {"name": name, "status": "todo", "note": ""})
         steps.append(step)
     save_json(path, {"steps": steps})
+    _summary_changed(path.parent)
     print(path)
     return 0
 
@@ -7437,7 +7587,9 @@ def cmd_step(args) -> int:
     step["status"] = args.status
     if args.note is not None:
         step["note"] = args.note
-    save_json(_steps_path(args.slug), {"steps": steps})
+    path = _steps_path(args.slug)
+    save_json(path, {"steps": steps})
+    _summary_changed(path.parent, "reopen" if args.status == "running" else "")
     return 0
 
 
@@ -8133,7 +8285,16 @@ def main(argv=None) -> int:
         p.error("unrecognized arguments: " + " ".join(unknown))
     handler = globals()[f"cmd_{args.cmd.replace('-', '_')}"]
     try:
-        return handler(args)
+        # A command may append several batches, sometimes under a lock. Publish once after it returns.
+        updates = {}
+        token = _summary_updates.set(updates)
+        try:
+            return handler(args)
+        finally:
+            _summary_updates.reset(token)
+            for folder, change in updates.items():
+                with contextlib.suppress(Exception):
+                    _write_summary(folder, **change)
     except LoopError as exc:
         print(f"keryx: {exc}", file=sys.stderr)
         return 1
