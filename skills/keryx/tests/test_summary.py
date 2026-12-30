@@ -130,6 +130,34 @@ class Summary(unittest.TestCase):
                 keryx._write_summary(self.d)
                 self.assertIsNone(self.summary()["pull"])
 
+    def test_pull_skips_labelled_lists_before_a_real_reference(self):
+        labels = ("closes issues #4", "steps #3 and #4", "rows #7",
+                  "issues #4, #5 and #6", "Steps: #3, #4, and #5")
+        for number, label in enumerate(labels, 12):
+            with self.subTest(label=label):
+                keryx.append_log_rows(self.d, [("ship", f"{label}. Merged as #{number}", "-", "-", "-")])
+                keryx._write_summary(self.d)
+                self.assert_pull(number, None, row=-1)
+
+    def test_slash_pair_blocks_fallback_but_a_path_does_not(self):
+        self.call("log", "ship", "#21", "-", "-", "-")
+        for pair in ("PR #12/#13", "#12/#13"):
+            with self.subTest(pair=pair):
+                self.call("log", "merge", pair, "-", "-", "-")
+                self.assertIsNone(self.summary()["pull"])
+        self.call("log", "ship", "a/#12", "-", "-", "-")
+        self.assertIsNone(self.summary()["pull"])
+
+    def test_style_declaration_ends_before_next_sentence(self):
+        for text, number in (("Outline: three parts. Merged as #12", 12),
+                             ("Border: solid #123. PR landed as #13", 13),
+                             ("background: #123456. Merged as #14", 14),
+                             ("box-shadow: 0 0 2px #123. See #15", 15)):
+            with self.subTest(text=text):
+                keryx.append_log_rows(self.d, [("merge", text, "-", "-", "-")])
+                keryx._write_summary(self.d)
+                self.assert_pull(number, None, row=-1)
+
     def test_pull_conflict_stops_at_deciding_row(self):
         self.call("log", "ship", "#41", "-", "-", "-")
         self.call("log", "merge", "PR 52", "-", "-", "pull request 63")
