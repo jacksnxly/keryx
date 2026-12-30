@@ -47,7 +47,7 @@ class Summary(unittest.TestCase):
         data = self.summary()
         self.assertEqual(data, dict(v=1, repo=self.repo.name, slug="demo", size="M", lane=None,
                                     updatedAt=data["updatedAt"], checks=[], review=None, qa=False,
-                                    report=None, finished=None, waiting=0, steps=[
+                                    report=None, finished=None, title=None, pull=None, waiting=0, steps=[
                                         dict(name="Build", state="todo", note=""),
                                         dict(name="Test", state="todo", note="")]))
         self.assertRegex(data["updatedAt"], r"^\d{4}-.*Z$")
@@ -57,6 +57,150 @@ class Summary(unittest.TestCase):
         for status in ("running", "failed", "done"):
             self.call("step", "1", status, "--note", "first\npart")
             self.assertEqual(self.summary()["steps"][0], dict(name="Build", state=status, note="first part"))
+
+    def assert_pull(self, number, url, *, row):
+        at = keryx.read_log_rows(self.d)[row][1][0]
+        self.assertEqual(self.summary()["pull"], dict(number=number, url=url, at=at))
+
+    def test_pull_time_includes_replaced_rows_in_any_phase(self):
+        self.git("remote", "add", "origin", "git@github.com:cloudlet/pebble.git")
+        url = "https://github.com/cloudlet/pebble/pull/42"
+        stamps = [f"2031-02-03T04:05:{n:02d}Z" for n in range(6)]
+        with mock.patch.object(keryx, "now", side_effect=stamps):
+            keryx.append_log_rows(self.d, [
+                ("intake", "issue #42", "-", "-", "-"),
+                ("review", "https://github.com/cloudlet/stone/pull/42", "-", "-", "-"),
+                ("ship", "PR 24", "-", "-", "-"),
+                ("review", "compared", "-", url, "-"),
+                ("ruling", "replaces row 4", "-", "-", "-"),
+                ("merge", "PR 42", "-", "-", "ok")])
+        keryx._write_summary(self.d)
+        self.assertEqual(self.summary()["pull"], dict(number=42, url=url, at=stamps[3]))
+
+    def test_pull_time_follows_the_selected_number_without_origin(self):
+        with mock.patch.object(keryx, "now", side_effect=[
+                "2031-02-03T04:05:01Z", "2031-02-03T04:05:02Z", "2031-02-03T04:05:03Z"]):
+            keryx.append_log_rows(self.d, [
+                ("ship", "PR 14", "-", "-", "-"),
+                ("plan", "watch", "-", "-", "#25"),
+                ("ci", "PR 25", "-", "-", "ok")])
+        keryx._write_summary(self.d)
+        self.assert_pull(25, None, row=1)
+
+    def test_title_uses_first_active_intake_decision(self):
+        keryx.append_log_rows(self.d, [
+            ("intake", "Old scope", "-", "-", "-"),
+            ("ruling", "replaces row 1", "-", "-", "-"),
+            ("intake", "  Sort\n  pebbles  ", "why", "evidence", "ok"),
+            ("intake", "Later scope", "-", "-", "-")])
+        keryx._write_summary(self.d)
+        self.assertEqual(self.summary()["title"], "Sort pebbles")
+
+    def test_title_redacts_secret_names(self):
+        self.call("log", "intake", "Check API_KEY: x", "-", "-", "-")
+        self.assertEqual(self.summary()["title"], "[redacted]")
+
+    def test_pull_phases_and_columns(self):
+        for phase, column, ref, number in [
+                ("merge", 0, "PR 7", 7), ("ship", 1, "PR #23", 23),
+                ("deploy", 2, "pull request 456", 456), ("release", 3, "(#5678)", 5678),
+                ("ci", 0, "PR 67890", 67890), ("finish", 1, "#789012", 789012)]:
+            with self.subTest(phase=phase):
+                cells = ["-", "-", "-", "-"]
+                cells[column] = ref
+                keryx.append_log_rows(self.d, [(phase, *cells)])
+                keryx._write_summary(self.d)
+                self.assert_pull(number, None, row=-1)
+
+    def test_pull_uses_only_this_runs_latest_active_shipping_row(self):
+        keryx.append_log_rows(state(self.repo, "other"), [("merge", "#55", "-", "-", "-")])
+        keryx.append_log_rows(self.d, [
+            ("ship", "#21", "-", "-", "-"), ("merge", "PR 32", "-", "-", "#32"),
+            ("ci", "PR 43", "-", "-", "-"), ("ruling", "replaces row 3", "-", "-", "-"),
+            ("review", "#54", "-", "-", "-"), ("finish", "row 65", "-", "-", "-")])
+        keryx._write_summary(self.d)
+        self.assert_pull(32, None, row=1)
+
+    def test_pull_ignores_non_references(self):
+        for text in ("row 12", "issue #12", "step #12", "word#12", "xPR 12", "#12px",
+                     "out/#12/file", "bin/PR 12", "#1234567", "#123abc", "v2.3#12",
+                     "#12.3", "PR 12.4", "https://example.org/a/b/pull/12"):
+            with self.subTest(text=text):
+                keryx.append_log_rows(self.d, [("ship", text, "-", "-", "-")])
+                keryx._write_summary(self.d)
+                self.assertIsNone(self.summary()["pull"])
+
+    def test_pull_skips_labelled_lists_before_a_real_reference(self):
+        labels = ("closes issues #4", "steps #3 and #4", "rows #7",
+                  "issues #4, #5 and #6", "Steps: #3, #4, and #5")
+        for number, label in enumerate(labels, 12):
+            with self.subTest(label=label):
+                keryx.append_log_rows(self.d, [("ship", f"{label}. Merged as #{number}", "-", "-", "-")])
+                keryx._write_summary(self.d)
+                self.assert_pull(number, None, row=-1)
+
+    def test_joined_pair_blocks_fallback_but_a_path_does_not(self):
+        for pair in ("PR #12/#13", "#12/#13", "PR #12-#13", "#12-#13"):
+            with self.subTest(pair=pair):
+                self.call("log", "ship", "#21", "-", "-", "-")
+                self.assertEqual(self.summary()["pull"]["number"], 21)
+                self.call("log", "merge", pair, "-", "-", "-")
+                self.assertIsNone(self.summary()["pull"])
+        self.call("log", "ship", "a/#12", "-", "-", "-")
+        self.assertIsNone(self.summary()["pull"])
+
+    def test_style_declaration_ends_before_next_sentence(self):
+        for text, number in (("Outline: three parts. Merged as #12", 12),
+                             ("Border: solid #123. PR landed as #13", 13),
+                             ("background: #123456. Merged as #14", 14),
+                             ("box-shadow: 0 0 2px #123. See #15", 15)):
+            with self.subTest(text=text):
+                keryx.append_log_rows(self.d, [("merge", text, "-", "-", "-")])
+                keryx._write_summary(self.d)
+                self.assert_pull(number, None, row=-1)
+
+    def test_pull_conflict_stops_at_deciding_row(self):
+        self.call("log", "ship", "#41", "-", "-", "-")
+        self.call("log", "merge", "PR 52", "-", "-", "pull request 63")
+        self.assertIsNone(self.summary()["pull"])
+
+    def test_pull_address_must_match_origin(self):
+        self.git("remote", "add", "origin", "git@github.com:cloudlet/pebble.git")
+        url = "https://github.com/cloudlet/pebble/pull/47"
+        self.call("log", "merge", "PR #47", "-", url, "-")
+        self.assert_pull(47, url, row=0)
+        for foreign in ("cloudlet/stone", "rainbow/pebble"):
+            with self.subTest(foreign=foreign):
+                self.call("log", "ship", f"https://github.com/{foreign}/pull/98", "-", "-", "-")
+                self.assertIsNone(self.summary()["pull"])
+
+    def test_pull_link_from_origin(self):
+        for remote in ("git@github.com:cloudlet/pebble", "ssh://git@github.com/cloudlet/pebble.git",
+                       "https://github.com/cloudlet/pebble", "https://sample:dummy@github.com/cloudlet/pebble.git",
+                       "https://elsewhere.example/cloudlet/pebble.git", "invalid"):
+            with self.subTest(remote=remote):
+                self.git("config", "remote.origin.url", remote)
+                self.call("log", "ci", "passed (#81)", "-", "-", "-")
+                url = "https://github.com/cloudlet/pebble/pull/81" if "github.com" in remote else None
+                self.assertNotIn("dummy", self.path.read_text())
+                self.assert_pull(81, url, row=0)
+
+    def test_pull_origin_failure_is_local_and_best_effort(self):
+        keryx.append_log_rows(self.d, [("merge", "PR 76", "-", "-", "-")] * 10)
+        with mock.patch("subprocess.run", side_effect=OSError) as run:
+            keryx._write_summary(self.d)
+        self.assertLessEqual(run.call_count, 1)
+        self.assert_pull(76, None, row=0)
+
+    def test_pull_survives_reopen(self):
+        self.call("log", "size", "S", "-", "-", "-")
+        self.call("steps", "Build", "Test")
+        self.call("log", "finish", "merged PR 82", "-", "-", "ok")
+        self.call("finish", "--head", self.head)
+        self.call("step", "1", "running")
+        self.assertIsNone(self.summary()["finished"])
+        at = next(c[0] for _, c in keryx.read_log_rows(self.d) if c[1] == "finish")
+        self.assertEqual(self.summary()["pull"], dict(number=82, url=None, at=at))
 
     def test_lane_last_writer_and_bad_cache(self):
         self.call("ask", "Ready?", env={"CLAUDE_CODE_SESSION_ID": "a" * 81, "TMUX_PANE": "%１"})

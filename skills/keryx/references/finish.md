@@ -2,6 +2,12 @@
 
 A display can read `<state>/summary.json` after a run writes its log or changes its plan. Format 1 has `v`, `slug`, `repo`, `lane` (sessionId and pane, preserved by `answer`), `updatedAt`, `size`, `steps` (first 40), `checks` (last 8 checks, QA and probes), `review` (counts from the newest valid findings), `qa` (nonempty file), `report` (repository-relative path), `finished` (after FINISHED until a step or round starts) and `waiting` (open questions in this run’s own log). The file is private, at most 32 KiB and best effort. A failed write leaves the previous snapshot in place. *(owner)*
 
+When a run reopens, `pull` still shows the pull request from its latest active merge, ship, deploy, release, ci or finish row that names one (`{"number": 12, "url": "https://github.com/cloudlet/pebble/pull/12", "at": "2031-02-03T04:05:03Z"}`), with `null` for a missing URL or for the whole field if the reference is missing or ambiguous.
+
+`pull.at` gives the ISO timestamp of the first row in any phase that mentions this repository’s selected pull request, including rows later replaced.
+
+`title` shows the decision from the first unreplaced `intake` row as one line with the usual secret redaction, or `null` if no such row exists.
+
 ## Before you finish
 
 - Run the done-when commands once more on the final head, and bring the branch up to date with its base (merge, not rebase, once it is shared). *(evidence)*
