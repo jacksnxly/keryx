@@ -2042,16 +2042,14 @@ def looks_secret(text: str) -> bool:
     return _has_credential(text) or _OPAQUE_RUN.search(text) is not None
 
 
-def _summary_secret_name(name: str) -> bool:
-    # Split camelCase and acronym boundaries (accessToken, APIKey) before folding case.
-    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", name)
-    parts = re.split(r"[_ .-]+", words.lower())
-    secret_parts = {"key", "apikey", "token", "secret", "password", "passwd", "passphrase", "credential"}
-    return any(part.removesuffix("s") in secret_parts for part in parts)
+# A secret word anywhere in a name counts, run together or not (PGPASSWORD, privatekey, API_KEY2). Only plain words that
+# hold one by accident are let through: hiding a word too many is better than showing a secret.
+SUMMARY_SECRET = re.compile(
+    r"passw|passphrase|secret(?!ar)|credential|token(?!i[sz])|(?<!mon)(?<!tur)(?<!don)key(?!board|note|word|stone)", re.I)
 
 
 def _has_credential(text: str, *, summary: bool = False) -> bool:
-    secret_name = _summary_secret_name if summary else SECRET_ENV.search
+    secret_name = (SUMMARY_SECRET if summary else SECRET_ENV).search
     for m in re.finditer(r"([A-Za-z_][\w.-]*)\s*[=:]\s*(?=\S)", text):
         if secret_name(m.group(1)):
             return True
