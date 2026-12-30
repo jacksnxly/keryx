@@ -7550,6 +7550,16 @@ def _pull_refs(cell: str):
         yield match
 
 
+def _mentions_pull(cells: list[str], number: int, base: str | None) -> bool:
+    for cell in cells[2:]:
+        for ref in _pull_refs(cell):
+            if ref["base"] and (not base or ref["base"].lower() != base.lower()):
+                continue
+            if int(ref["number"]) == number:
+                return True
+    return False
+
+
 def _summary_pull(rows: list, replaced: set[int], root: Path, origin) -> dict | None:
     for n, cells in reversed(rows):
         if n in replaced or cells[1] not in {"merge", "ship", "deploy", "release", "ci", "finish"}:
@@ -7566,8 +7576,12 @@ def _summary_pull(rows: list, replaced: set[int], root: Path, origin) -> dict | 
         if addresses:
             if not base or any(ref["base"].lower() != base.lower() for ref in addresses):
                 return None
-            return {"number": number, "url": addresses[0][0].rstrip("/")}
-        return {"number": number, "url": f"{base}/pull/{number}" if base else None}
+            url = addresses[0][0].rstrip("/")
+        else:
+            url = f"{base}/pull/{number}" if base else None
+        # Even a replaced decision tells us when the run first knew about this pull.
+        at = next(c[0] for i, c in rows if i == n or _mentions_pull(c, number, base))
+        return {"number": number, "url": url, "at": _summary_line(at)}
     return None
 
 
@@ -7581,10 +7595,12 @@ def _write_summary(d: Path, *, claim_lane: bool = True, event: str = "", report:
     old = _load_object(path)
     steps = _steps_from_file(d / "steps.json") if (d / "steps.json").exists() else []
     replaced = _replaced_rows(rows)
+    title = next((_summary_line(c[2]) for n, c in rows if n not in replaced and c[1] == "intake"), None)
     checks = [c for n, c in rows if n not in replaced and c[1] in {"check", "qa", "probe"}][-8:]
     qa = qa_file(d, roots=[d.parent])
     data = {
         "v": 1,
+        "title": title,
         "repo": root.name if re.fullmatch(r"[a-zA-Z0-9._-]+", root.name) else _summary_line(root.name),
         "slug": d.name if SLUG_PATTERN.fullmatch(d.name) else _summary_line(d.name),
         "lane": _summary_lane(old, claim=claim_lane),
