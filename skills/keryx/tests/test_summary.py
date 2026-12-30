@@ -1,0 +1,186 @@
+"""A display can follow a run using only its public summary."""
+import json
+import os
+import stat
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import keryx  # noqa: E402
+from test_field_adapter import brief, cli, machine  # noqa: E402
+from test_field_finish import CLEAN, state  # noqa: E402
+from test_keryx import _two_commit_repo  # noqa: E402
+
+
+class Summary(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.repo, self.git, self.base, self.head = _two_commit_repo(tmp.name)
+        self.env = machine(tmp.name)
+        self.prompt = brief(tmp.name)
+        self.d = state(self.repo, "demo").resolve()
+        self.path = self.d / "summary.json"
+        env = mock.patch.dict(os.environ, self.env, clear=False)
+        env.start()
+        self.addCleanup(env.stop)
+        for key in ("CLAUDE_CODE_SESSION_ID", "TMUX_PANE", "KERYX_EXECUTOR"):
+            os.environ.pop(key, None)
+
+    def call(self, cmd, *args, env=None, code=0):
+        status, out, err = cli(self.repo, [cmd, "--slug", "demo", *args], env)
+        self.assertEqual(status, code, out + err)
+        return out
+
+    def summary(self):
+        self.assertTrue(self.path.exists(), "missing run summary")
+        return json.loads(self.path.read_text())
+
+    def test_format_and_plan(self):
+        self.call("steps", "Build", "Test")
+        self.assertFalse(self.path.exists())
+        self.call("log", "size", "M", "-", "-", "-")
+        data = self.summary()
+        self.assertEqual(data, dict(v=1, repo=self.repo.name, slug="demo", size="M", lane=None,
+                                    updatedAt=data["updatedAt"], checks=[], review=None, qa=False,
+                                    report=None, finished=None, waiting=0, steps=[
+                                        dict(name="Build", state="todo", note=""),
+                                        dict(name="Test", state="todo", note="")]))
+        self.assertRegex(data["updatedAt"], r"^\d{4}-.*Z$")
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.call("steps", "Build", "Test", "Ship")
+        self.assertEqual(len(self.summary()["steps"]), 3)
+        for status in ("running", "failed", "done"):
+            self.call("step", "1", status, "--note", "first\npart")
+            self.assertEqual(self.summary()["steps"][0], dict(name="Build", state=status, note="first part"))
+
+    def test_lane_last_writer_and_bad_cache(self):
+        self.call("ask", "Ready?", env={"CLAUDE_CODE_SESSION_ID": "a" * 81, "TMUX_PANE": "%１"})
+        self.assertIsNone(self.summary()["lane"])
+        self.assertEqual(self.summary()["waiting"], 1)
+        self.path.write_text("{")
+        self.call("ask", "Ship?", env={"CLAUDE_CODE_SESSION_ID": "a-1_b", "TMUX_PANE": "%12"})
+        self.assertEqual(self.summary()["lane"], {"sessionId": "a-1_b", "pane": "%12"})
+        self.call("answer", "1", "yes", env={"CLAUDE_CODE_SESSION_ID": "b", "TMUX_PANE": "1"})
+        self.assertEqual(self.summary()["waiting"], 1)
+        self.call("log", "note", "x", "-", "-", "-", env={"CLAUDE_CODE_SESSION_ID": "x/y"})
+        self.assertEqual(self.summary()["lane"], {"sessionId": "b", "pane": None})
+        self.call("answer", "2", "yes")
+        self.assertEqual(self.summary()["waiting"], 0)
+        self.assertEqual(self.summary()["lane"], {"sessionId": "b", "pane": None})
+
+    def test_older_log_findings_and_report(self):
+        self.d.mkdir(parents=True)
+        keryx.append_log_rows(self.d, [(kind, str(i), "-", "-", "pass")
+                                       for i, kind in enumerate(["qa", "check", "probe"] * 4)])
+        self.path.unlink(missing_ok=True)
+        self.call("review-brief", "--base", self.base, "--head", self.head)
+        self.assertEqual(len(self.summary()["checks"]), 8)
+        review = self.d / "review"
+        (review / "a.findings.md").write_text(CLEAN.format(head=self.base))
+        (review / "b.findings.md").write_text(CLEAN.format(head=self.head).replace(
+            "none", "\n- first — P1 — 0.9\n- second - P2 - .7"))
+        (review / "c.findings.md").write_text("bad")
+        qa = self.d / "qa" / "QA.md"
+        qa.parent.mkdir()
+        qa.write_text("checked")
+        self.call("report")
+        data = self.summary()
+        self.assertTrue(data["qa"])
+        self.assertRegex(data["review"]["at"], r"^\d{4}-.*Z$")
+        self.assertEqual(data["report"], str(next((self.repo / "docs/keryx").glob("*-demo.md")).relative_to(self.repo)))
+        self.assertEqual(data["review"], dict(head=self.head, at=data["review"]["at"],
+                                              p0=0, p1=1, p2=1, p3=0, rounds=2))
+        self.assertEqual(data["checks"][0]["text"], "4")
+        self.assertEqual(data["checks"][-1], dict(kind="probe", text="11", at=data["checks"][-1]["at"],
+                                                  result="pass"))
+
+    def test_only_finish_closes_and_new_work_reopens(self):
+        self.call("log", "size", "S", "-", "-", "-")
+        self.call("finish", "--head", self.head, code=1)
+        self.call("log", "finish", "shipped", "-", "-", "ok")
+        self.assertIsNone(self.summary()["finished"])
+        self.call("steps", "Build", "Test")
+        self.assertIn("FINISHED  demo", self.call("finish", "--head", self.head))
+        finished = self.summary()["finished"]
+        self.assertEqual(finished, dict(head=self.head, at=finished["at"], text="shipped"))
+        self.path.unlink()
+        self.call("log", "cleanup", "removed", "-", "-", "-")
+        self.assertEqual(self.summary()["finished"], finished)
+        self.call("step", "1", "running")
+        self.assertIsNone(self.summary()["finished"])
+        self.call("step", "1", "done")
+        self.assertIsNone(self.summary()["finished"])
+        self.call("finish", "--head", self.head)
+        self.assertTrue(self.summary()["finished"])
+        self.call("create", "--runner", "subagent", "--prompt-file", self.prompt)
+        self.assertIsNone(self.summary()["finished"])
+        self.call("mark", "--status", "FINISHED", "--no-check", env={"TMUX_PANE": "%3"})
+        self.assertEqual(self.summary()["lane"]["pane"], "%3")
+        with mock.patch("os.replace", wraps=os.replace) as replace:
+            self.call("status")
+            self.assertFalse(any(Path(c.args[1]) == self.path for c in replace.call_args_list))
+        self.call("fetch", env={"TMUX_PANE": "%4"})
+        self.assertEqual(self.summary()["lane"]["pane"], "%4")
+        self.assertFalse((self.d / "rounds/01/summary.json").exists())
+
+    def test_readers_and_failed_publication(self):
+        self.call("log", "size", "L", "-", "-", "-")
+        self.summary()
+        old = self.path.read_bytes()
+        for argv in (["progress", "--slug", "demo"], ["inbox"], ["grants"], ["executors"]):
+            with mock.patch("os.replace", wraps=os.replace) as replace:
+                cli(self.repo, argv, {"TMUX_PANE": "%9"})
+                self.assertFalse(any(Path(c.args[1]) == self.path for c in replace.call_args_list))
+        with mock.patch("os.replace", side_effect=PermissionError) as replace:
+            status, out, err = cli(self.repo, ["log", "--slug", "demo", "size", "S", "-", "-", "-"])
+        self.assertEqual((status, out, err), (0, f"{self.d / 'decisions.tsv'}  row 2\n", ""))
+        self.assertEqual(replace.call_count, 1)
+        self.assertEqual(Path(replace.call_args.args[0]).parent, self.d)
+        self.assertEqual(self.path.read_bytes(), old)
+        self.assertFalse(list(self.d.glob("*.tmp")))
+        with mock.patch("tempfile.mkstemp", side_effect=PermissionError("unwritable folder")):
+            self.call("log", "size", "M", "-", "-", "-")
+        self.assertEqual(self.path.read_bytes(), old)
+
+    def test_text_and_byte_limits(self):
+        value = "gh" + "p_" + "z" * 24
+        self.call("log", "check", "test " + value, "-", "-", "a" * 10 + " " + "界 " * 120)
+        self.call("steps", *(str(i) + " 🍂" * 150 for i in range(60)))
+        self.call("step", "1", "running", "--note=--token=" + value)
+        data = self.summary()
+        self.assertLessEqual(self.path.stat().st_size, 32768)
+        self.assertNotIn(value, self.path.read_text())
+        self.assertTrue(0 < len(data["steps"]) <= 40)
+        self.assertTrue(data["checks"][0]["result"].endswith("…"))
+        for item in data["steps"] + data["checks"]:
+            for text in item.values():
+                self.assertLessEqual(len(text), 200)
+                self.assertEqual(text.splitlines(), [text] if text else [])
+
+    def test_large_run_without_extra_git(self):
+        self.d.mkdir(parents=True)
+        keryx.append_log_rows(self.d, [("check", str(i), "-", "-", "pass") for i in range(2000)])
+        self.path.unlink(missing_ok=True)
+        review = self.d / "review"
+        review.mkdir()
+        for n in range(40):
+            (review / f"{n:02d}.findings.md").write_text(CLEAN.format(head=self.head))
+        with mock.patch.object(keryx, "git", side_effect=AssertionError), mock.patch.object(
+                keryx, "slug_dir", return_value=self.d):
+            start = time.monotonic()
+            self.call("steps", "One", "Two")
+            elapsed = time.monotonic() - start
+        self.assertEqual(self.summary()["review"]["rounds"], 40)
+        self.assertEqual(self.summary()["checks"][-1]["text"], "1999")
+        self.assertLess(elapsed, 0.7)
+
+    def test_documented_format(self):
+        skill = Path(__file__).resolve().parents[1]
+        self.assertIn("summary.json", (skill / "references/finish.md").read_text())
+        changes = (skill.parents[1] / "CHANGELOG.md").read_text()
+        self.assertIn("summary.json", changes.partition("## Unreleased")[2].split("\n## ")[0])

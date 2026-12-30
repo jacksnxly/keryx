@@ -32,7 +32,11 @@ class AKilledRoundHasEnded(unittest.TestCase):
         (r / "run.json").write_text(json.dumps({"runner": "cli", "pid": gone.pid, "status": "RUNNING"}))
         (r / "prompt.md").write_text("Mode: IMPLEMENT\n")
         (r / "events.ndjson").write_text("".join(json.dumps(e) + "\n" for e in events))
+        summary = d / "summary.json"
+        summary.unlink(missing_ok=True)
         code, out, err = cli(repo, ["wait", "--slug", "s", "--no-check"], env)
+        self.assertTrue(summary.exists(), "an ended round must refresh the run summary")
+        self.assertIsNone(json.loads(summary.read_text())["finished"])
         return code, out + err, json.loads((r / "run.json").read_text())["status"]
 
     def test_without_a_report_it_is_an_error_and_the_next_command_is_printed(self):
