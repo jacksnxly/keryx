@@ -2031,14 +2031,21 @@ def setup_note(environ: dict) -> str | None:
     return None if config_path(environ).exists() else SETUP_NOTE
 
 
+_OPAQUE_RUN = re.compile(r"[A-Za-z0-9]{32,}")
+
+
 def looks_secret(text: str) -> bool:
     """True for a credential-looking NAME=value pair, a known token prefix, or a long opaque run."""
+    return _has_credential(text) or _OPAQUE_RUN.search(text) is not None
+
+
+def _has_credential(text: str) -> bool:
     for m in re.finditer(r"([A-Za-z_][\w.-]*)\s*[=:]\s*(\S+)", text):
         if SECRET_ENV.search(m.group(1)):
             return True
     if re.search(r"(?:ghp_|github_pat_|sk-|xox|AKIA|glpat-)[A-Za-z0-9_-]{16,}", text):
         return True
-    return re.search(r"[A-Za-z0-9]{32,}", text) is not None
+    return False
 
 
 def memory_file(scope: str, environ: dict) -> Path | None:
@@ -3128,12 +3135,12 @@ def _print_inbox(environ: dict, include_roots: bool, limit: int = 20, show_old: 
         print("inbox empty")
 
 
-def _run_questions(d: Path, *, roots: list[Path] | None = None) -> list[tuple[int, list[str]]]:
+def _run_questions(d: Path) -> list[tuple[int, list[str]]]:
     """The open questions of one run and of the slices it names — never another run's: a session shows what it
     asked, and `inbox` is the one list across runs (seen 2026-11-12: four parallel sessions each showed one run's
     ten questions, and the owner answered once and then told three more sessions "already answered")."""
     found = []
-    for folder in run_folders(d, roots=roots):
+    for folder in run_folders(d):
         try:
             rows = read_log_rows(folder)
         except (OSError, ValueError):
@@ -7426,12 +7433,16 @@ def _summary_changed(d: Path, event: str = "", **fields) -> None:
 def _summary_line(value: str, limit: int = 200) -> str:
     line = _one_line(value)
     text = redact(line)
-    if looks_secret(text):
+    # A token prefix can end in a dash immediately before a hex word.
+    if _has_credential(text):
+        return "[redacted]"
+    text = re.sub(r"\b(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})\b", lambda m: m[0][:12], text)
+    if _OPAQUE_RUN.search(text):
         return "[redacted]"
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def _summary_lane(previous: dict) -> dict | None:
+def _summary_lane(previous: dict, *, claim: bool) -> dict | None:
     def valid(session, pane):
         if not isinstance(session, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", session):
             session = None
@@ -7441,11 +7452,14 @@ def _summary_lane(previous: dict) -> dict | None:
             return {"sessionId": session, "pane": pane}
         return None
 
-    lane = valid(os.environ.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("TMUX_PANE"))
+    if claim:
+        lane = valid(os.environ.get("CLAUDE_CODE_SESSION_ID"), os.environ.get("TMUX_PANE"))
+        if lane:
+            return lane
     old = previous.get("lane")
-    if lane is None and isinstance(old, dict):
-        lane = valid(old.get("sessionId"), old.get("pane"))
-    return lane
+    if isinstance(old, dict):
+        return valid(old.get("sessionId"), old.get("pane"))
+    return None
 
 
 def _summary_review(d: Path) -> dict | None:
@@ -7493,7 +7507,7 @@ def _summary_report(d: Path, root: Path, old: dict) -> str | None:
     return max(found, default=None)
 
 
-def _write_summary(d: Path, *, event: str = "", report: str | None = None) -> None:
+def _write_summary(d: Path, *, claim_lane: bool = True, event: str = "", report: str | None = None) -> None:
     rows = read_log_rows(d)
     if not rows:
         return
@@ -7505,7 +7519,8 @@ def _write_summary(d: Path, *, event: str = "", report: str | None = None) -> No
     checks = [c for n, c in rows if n not in replaced and c[1] in {"check", "qa", "probe"}][-8:]
     qa = qa_file(d, roots=[d.parent])
     data = {
-        "v": 1, "repo": _summary_line(root.name), "slug": _summary_line(d.name), "lane": _summary_lane(old),
+        "v": 1, "repo": _summary_line(root.name), "slug": _summary_line(d.name),
+        "lane": _summary_lane(old, claim=claim_lane),
         "updatedAt": now(), "size": run_size(rows),
         "steps": [{"name": _summary_line(s["name"]), "state": s["status"],
                    "note": _summary_line(s.get("note", ""))} for s in steps[:40]],
@@ -7513,7 +7528,7 @@ def _write_summary(d: Path, *, event: str = "", report: str | None = None) -> No
                     "at": _summary_line(c[0])} for c in checks],
         "review": _summary_review(d), "qa": qa.is_file() and bool(qa.read_text().strip()),
         "report": report or _summary_report(d, root, old),
-        "finished": _summary_finished(d, rows, old, event), "waiting": len(_run_questions(d, roots=[d.parent])),
+        "finished": _summary_finished(d, rows, old, event), "waiting": len(_open_questions(rows)),
     }
     # Keep every selected step even when JSON escaping or multibyte characters fill the byte budget.
     limit = 200
@@ -8294,7 +8309,7 @@ def main(argv=None) -> int:
             _summary_updates.reset(token)
             for folder, change in updates.items():
                 with contextlib.suppress(Exception):
-                    _write_summary(folder, **change)
+                    _write_summary(folder, claim_lane=args.cmd != "answer", **change)
     except LoopError as exc:
         print(f"keryx: {exc}", file=sys.stderr)
         return 1

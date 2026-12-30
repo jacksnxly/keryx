@@ -1,6 +1,6 @@
 # Finish
 
-A display can read `<state>/summary.json` after a run writes its log or changes its plan. Format 1 has `v`, `slug`, `repo`, `lane` (sessionId and pane), `updatedAt`, `size`, `steps` (first 40), `checks` (last 8 checks, QA and probes), `review` (counts from the newest valid findings), `qa` (nonempty file), `report` (repository-relative path), `finished` (after FINISHED until a step or round starts) and `waiting` (open questions). The file is private, at most 32 KiB and best effort. A failed write leaves the previous snapshot in place. *(owner)*
+A display can read `<state>/summary.json` after a run writes its log or changes its plan. Format 1 has `v`, `slug`, `repo`, `lane` (sessionId and pane, preserved by `answer`), `updatedAt`, `size`, `steps` (first 40), `checks` (last 8 checks, QA and probes), `review` (counts from the newest valid findings), `qa` (nonempty file), `report` (repository-relative path), `finished` (after FINISHED until a step or round starts) and `waiting` (open questions in this run’s own log). The file is private, at most 32 KiB and best effort. A failed write leaves the previous snapshot in place. *(owner)*
 
 ## Before you finish
 
