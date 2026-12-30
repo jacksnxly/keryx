@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Run summary.** A display can match an agent to its run from `<state>/summary.json`. Format 1 records the session and pane, plan, recent checks, review counts, QA, report, open questions and finish status in at most 32 KiB.
+
 ## 1.11.1 — 2026-12-22
 
 - **`turn`:** a waiting command whose ticket file was removed draws a new one instead of waiting unseen, and free memory is checked before a place is locked, so a process frozen in between keeps no place.
