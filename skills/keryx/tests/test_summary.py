@@ -167,15 +167,17 @@ class Summary(unittest.TestCase):
             with self.subTest(before=before):
                 self.assertEqual(keryx._summary_line(before + token), "[redacted]")
 
-    def test_summary_recognises_whole_secret_name_parts(self):
-        for name in ("monkey", "keyboard", "tokenizer", "tokenizerConfig", "secretary", "keyboards"):
+    def test_summary_keeps_ordinary_words_and_hides_secret_names(self):
+        for name in ("monkey", "keyboard", "tokenizer", "tokenizerConfig", "secretary", "keyboards", "Turkey", "keynote"):
             for sep in (": ", "="):
                 with self.subTest(name=name, sep=sep):
                     line = name + sep + "fixed"
                     self.assertEqual(keryx._summary_line(line), line)
         for name in ("API_KEY", "apiKey", "DB_PASSWORD", "client-secret", "accessToken", "key",
                      "keys", "apikeys", "accessTokens", "db.secrets", "passwords", "passwds",
-                     "passphrase", "passphrases", "userCredential", "client_credentials"):
+                     "passphrase", "passphrases", "userCredential", "client_credentials",
+                     "PGPASSWORD", "NPM_AUTHTOKEN", "DJANGO_SECRETKEY", "privatekey", "API_KEY2", "sshkey",
+                     "KEYFILE", "mypasswd", "tokenValue", "keyId"):
             for sep in (": ", "="):
                 with self.subTest(name=name, sep=sep):
                     self.assertEqual(keryx._summary_line(name + sep + "x"), "[redacted]")
