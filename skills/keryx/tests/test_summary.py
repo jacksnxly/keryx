@@ -65,13 +65,69 @@ class Summary(unittest.TestCase):
         self.path.write_text("{")
         self.call("ask", "Ship?", env={"CLAUDE_CODE_SESSION_ID": "a-1_b", "TMUX_PANE": "%12"})
         self.assertEqual(self.summary()["lane"], {"sessionId": "a-1_b", "pane": "%12"})
-        self.call("answer", "1", "yes", env={"CLAUDE_CODE_SESSION_ID": "b", "TMUX_PANE": "1"})
-        self.assertEqual(self.summary()["waiting"], 1)
+        self.call("log", "note", "started", "-", "-", "-", env={"CLAUDE_CODE_SESSION_ID": "b", "TMUX_PANE": "1"})
         self.call("log", "note", "x", "-", "-", "-", env={"CLAUDE_CODE_SESSION_ID": "x/y"})
         self.assertEqual(self.summary()["lane"], {"sessionId": "b", "pane": None})
+        self.call("answer", "1", "yes")
+        self.assertEqual(self.summary()["waiting"], 1)
         self.call("answer", "2", "yes")
         self.assertEqual(self.summary()["waiting"], 0)
         self.assertEqual(self.summary()["lane"], {"sessionId": "b", "pane": None})
+
+    def test_answer_preserves_both_runs_lanes(self):
+        owner = {"CLAUDE_CODE_SESSION_ID": "a", "TMUX_PANE": "%1"}
+        helper = {"CLAUDE_CODE_SESSION_ID": "b", "TMUX_PANE": "%2"}
+        self.call("ask", "Ready?", env=owner)
+        code, out, err = cli(self.repo, ["ask", "--slug", "other", "Ship?"], helper)
+        self.assertEqual(code, 0, out + err)
+        self.call("answer", "1", "yes", env=helper)
+        self.assertEqual(self.summary()["waiting"], 0)
+        self.assertEqual(self.summary()["lane"], {"sessionId": "a", "pane": "%1"})
+        other = json.loads((state(self.repo, "other") / "summary.json").read_text())
+        self.assertEqual(other["lane"], {"sessionId": "b", "pane": "%2"})
+
+    def test_first_summary_on_answer_has_no_lane(self):
+        self.call("ask", "Ready?")
+        self.path.unlink()
+        self.call("answer", "1", "yes", env={"TMUX_PANE": "%2"})
+        self.assertIsNone(self.summary()["lane"])
+
+    def test_waiting_counts_only_this_log(self):
+        self.call("ask", "Ready?")
+        (self.d / "PLAN.md").write_text("## Slices\n- demo-api: owns the API\n")
+        code, out, err = cli(self.repo, ["ask", "--slug", "demo-api", "Ship?"])
+        self.assertEqual(code, 0, out + err)
+        self.call("log", "note", "reviewed", "-", "-", "-")
+        self.assertEqual(self.summary()["waiting"], 1)
+        self.call("answer", "1", "yes")
+        self.assertEqual(self.summary()["waiting"], 0)
+
+    def test_full_commit_ids_in_checks(self):
+        self.call("log", "check", f"tested {self.head}", "-", "-", f"base {self.base}")
+        check = self.summary()["checks"][-1]
+        self.assertEqual(check["text"], f"tested {self.head[:12]}")
+        self.assertEqual(check["result"], f"base {self.base[:12]}")
+
+    def test_commit_ids_in_steps_and_finish(self):
+        head = "Ab12" * 16
+        self.call("log", "size", "S", "-", "-", "-")
+        self.call("steps", f"Build ({head})", "Test")
+        self.call("step", "1", "done", "--note", f"{self.head} checked")
+        self.call("log", "finish", f"shipped {head}", "-", "-", "ok")
+        self.call("finish", "--head", self.head)
+        data = self.summary()
+        self.assertEqual(data["steps"][0]["name"], f"Build ({head[:12]})")
+        self.assertEqual(data["steps"][0]["note"], f"{self.head[:12]} checked")
+        self.assertEqual(data["finished"]["text"], f"shipped {head[:12]}")
+
+    def test_only_standalone_commit_ids_are_shortened(self):
+        token = "gh" + "p_" + "z" * 24
+        self.call("log", "check", f"{self.head} and {token}", "-", "-", "ok")
+        self.call("log", "check", "prefix" + self.head, "-", "-", "ok")
+        self.call("log", "check", "sk" + "-" + self.head, "-", "-", "ok")
+        self.call("log", "check", self.base, "-", "-", "ok")
+        self.assertEqual([row["text"] for row in self.summary()["checks"]],
+                         ["[redacted]", "[redacted]", "[redacted]", self.base[:12]])
 
     def test_older_log_findings_and_report(self):
         self.d.mkdir(parents=True)
