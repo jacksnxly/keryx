@@ -7534,10 +7534,10 @@ def _github_origin(root: Path) -> str | None:
 
 
 _PULL_REF = re.compile(
-    r"(?:(?P<slash>/#)|(?<![\w/\\.-])"
+    r"(?:(?P<joined>[/-]#)|(?<![\w/\\.-])"
     r"(?:(?P<base>https://github\.com/[a-z0-9-]+/[a-z0-9_.-]+)/pull/"
     r"|(?:PR|pull request)\s+#?|#))"
-    r"(?P<number>[0-9]{1,6})(?(base)/?)(?![\w\\-]|\.\d|/(?!#[0-9]))", re.I)
+    r"(?P<number>[0-9]{1,6})(?(base)/?)(?![\w\\]|\.\d|[/-](?!#[0-9]))", re.I)
 _NON_PULL_LABEL = re.compile(
     r"\b(?P<label>issues?|steps?|rows?)\s*[:=]?\s*$"
     r"|\b(?:colou?r|hex|background|border|fill|stroke)\s*[:=]?\s*$"
@@ -7551,9 +7551,9 @@ def _pull_refs(cell: str):
     skip = False
     for match in _PULL_REF.finditer(cell):
         start = match.start()
-        if match["slash"]:
+        if match["joined"]:
             if not end or start != end:
-                continue  # A slash joins adjacent references only.
+                continue  # A slash or dash joins adjacent references only.
         else:
             # Inspect each gap once, even in a long chain of references.
             bare = match[0].startswith("#")

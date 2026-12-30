@@ -139,10 +139,11 @@ class Summary(unittest.TestCase):
                 keryx._write_summary(self.d)
                 self.assert_pull(number, None, row=-1)
 
-    def test_slash_pair_blocks_fallback_but_a_path_does_not(self):
-        self.call("log", "ship", "#21", "-", "-", "-")
-        for pair in ("PR #12/#13", "#12/#13"):
+    def test_joined_pair_blocks_fallback_but_a_path_does_not(self):
+        for pair in ("PR #12/#13", "#12/#13", "PR #12-#13", "#12-#13"):
             with self.subTest(pair=pair):
+                self.call("log", "ship", "#21", "-", "-", "-")
+                self.assertEqual(self.summary()["pull"]["number"], 21)
                 self.call("log", "merge", pair, "-", "-", "-")
                 self.assertIsNone(self.summary()["pull"])
         self.call("log", "ship", "a/#12", "-", "-", "-")
