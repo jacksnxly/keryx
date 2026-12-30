@@ -7534,20 +7534,36 @@ def _github_origin(root: Path) -> str | None:
 
 
 _PULL_REF = re.compile(
-    r"(?<![\w/\\.-])"
+    r"(?:(?P<slash>/#)|(?<![\w/\\.-])"
     r"(?:(?P<base>https://github\.com/[a-z0-9-]+/[a-z0-9_.-]+)/pull/"
-    r"|(?:PR|pull request)\s+#?|#)"
-    r"(?P<number>[0-9]{1,6})(?(base)/?)(?![\w/\\-]|\.\d)", re.I)
+    r"|(?:PR|pull request)\s+#?|#))"
+    r"(?P<number>[0-9]{1,6})(?(base)/?)(?![\w\\-]|\.\d|/(?!#[0-9]))", re.I)
 _NON_PULL_LABEL = re.compile(
-    r"\b(?:issue|step|row|colou?r|hex|background|border|fill|stroke)\s*[:=]?\s*$"
-    r"|\b(?:[\w-]*shadow|border|background|outline)\s*:[^;{}]*$|https?://\S*$", re.I)
+    r"\b(?P<label>issues?|steps?|rows?)\s*[:=]?\s*$"
+    r"|\b(?:colou?r|hex|background|border|fill|stroke)\s*[:=]?\s*$"
+    r"|\b(?:[\w-]*shadow|border|background|outline)\s*:(?:[^;{}.]|\.(?=\d))*$|https?://\S*$", re.I)
+_LIST_SEPARATOR = re.compile(r"\s*(?:,\s*(?:and\s+)?|and\s+|&\s*)", re.I)
 
 
 def _pull_refs(cell: str):
+    end = 0
+    in_list = False
+    skip = False
     for match in _PULL_REF.finditer(cell):
-        if match[0].startswith("#") and _NON_PULL_LABEL.search(cell, 0, match.start()):
-            continue
-        yield match
+        start = match.start()
+        if match["slash"]:
+            if not end or start != end:
+                continue  # A slash joins adjacent references only.
+        else:
+            # Inspect each gap once, even in a long chain of references.
+            bare = match[0].startswith("#")
+            label = _NON_PULL_LABEL.search(cell, end, start) if bare else None
+            continues = in_list and bare and _LIST_SEPARATOR.fullmatch(cell, end, start)
+            in_list = bool(label["label"] if label else continues)
+            skip = in_list or label is not None
+        end = match.end()
+        if not skip:
+            yield match
 
 
 def _mentions_pull(cells: list[str], number: int, base: str | None) -> bool:
