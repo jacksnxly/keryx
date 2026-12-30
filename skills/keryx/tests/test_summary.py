@@ -86,6 +86,31 @@ class Summary(unittest.TestCase):
         other = json.loads((state(self.repo, "other") / "summary.json").read_text())
         self.assertEqual(other["lane"], {"sessionId": "b", "pane": "%2"})
 
+    def test_finish_closes_a_followup_without_claiming_its_source(self):
+        def run(slug, session, cmd, *args):
+            env = {"CLAUDE_CODE_SESSION_ID": session}
+            code, out, err = cli(self.repo, [cmd, "--slug", slug, *args], env)
+            self.assertEqual(code, 0, out + err)
+            return out
+
+        run("parent", "a", "log", "next", "Ship it", "-", "-", "safe")
+        run("child", "b", "log", "intake", "Ships parent#1", "-", "-", "ok")
+        run("child", "b", "log", "size", "S", "-", "-", "ok")
+        run("child", "b", "log", "finish", "shipped", "-", "-", "ok")
+        out = run("child", "b", "finish", "--head", self.head)
+        self.assertIn("closed    parent row 1", out)
+        for slug, session in (("parent", "a"), ("child", "b")):
+            data = json.loads((state(self.repo, slug) / "summary.json").read_text())
+            self.assertEqual(data["lane"], {"sessionId": session, "pane": None})
+
+    def test_first_summary_on_a_followup_source_has_no_lane(self):
+        self.call("log", "next", "Ship it", "-", "-", "safe")
+        self.path.unlink()
+        code, out, err = cli(self.repo, ["log", "--slug", "child", "intake", "Ship it", "-", "-", "ok",
+                                         "--from", "demo:1"], {"TMUX_PANE": "%7"})
+        self.assertEqual(code, 0, out + err)
+        self.assertIsNone(self.summary()["lane"])
+
     def test_first_summary_on_answer_has_no_lane(self):
         self.call("ask", "Ready?")
         self.path.unlink()
@@ -119,6 +144,41 @@ class Summary(unittest.TestCase):
         self.assertEqual(data["steps"][0]["name"], f"Build ({head[:12]})")
         self.assertEqual(data["steps"][0]["note"], f"{self.head[:12]} checked")
         self.assertEqual(data["finished"]["text"], f"shipped {head[:12]}")
+
+    def test_folder_names_in_the_summary(self):
+        for repo, slug, expected in (("Repo_1." + "a" * 36, "b" * 61, True),
+                                     ("task-summary-for-the-display", "fix-disk-usage-report-on-node", True),
+                                     ("a" * 36 + "!", "b" * 62, False)):
+            with self.subTest(repo=repo, slug=slug):
+                folder = state(self.repo.parent / repo, slug)
+                folder.mkdir(parents=True)
+                keryx.append_log_rows(folder, [("size", "S", "-", "-", "ok")])
+                keryx._write_summary(folder)
+                data = json.loads((folder / "summary.json").read_text())
+                self.assertEqual((data["repo"], data["slug"]),
+                                 (repo, slug) if expected else ("[redacted]", "[redacted]"))
+
+    def test_summary_token_prefix_boundaries(self):
+        token = "sk" + "-" + "x" * 21
+        for line in ("task-summary-for-the-display", "fix-disk-usage-report-on-node", "1" + token):
+            with self.subTest(line=line):
+                self.assertEqual(keryx._summary_line(line), line)
+        for before in ("", " ", "=", "'", "(", "_"):
+            with self.subTest(before=before):
+                self.assertEqual(keryx._summary_line(before + token), "[redacted]")
+
+    def test_summary_recognises_whole_secret_name_parts(self):
+        for name in ("monkey", "keyboard", "tokenizer", "tokenizerConfig", "secretary", "keyboards"):
+            for sep in (": ", "="):
+                with self.subTest(name=name, sep=sep):
+                    line = name + sep + "fixed"
+                    self.assertEqual(keryx._summary_line(line), line)
+        for name in ("API_KEY", "apiKey", "DB_PASSWORD", "client-secret", "accessToken", "key",
+                     "keys", "apikeys", "accessTokens", "db.secrets", "passwords", "passwds",
+                     "passphrase", "passphrases", "userCredential", "client_credentials"):
+            for sep in (": ", "="):
+                with self.subTest(name=name, sep=sep):
+                    self.assertEqual(keryx._summary_line(name + sep + "x"), "[redacted]")
 
     def test_only_standalone_commit_ids_are_shortened(self):
         token = "gh" + "p_" + "z" * 24
